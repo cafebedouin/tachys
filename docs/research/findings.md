@@ -1660,8 +1660,12 @@ two cases in `aPaymentSentIsSaidToStandWhereTheWalletFileSaysItStands`. The firs
 case were each seen to fail with the fix taken out, and the app's first with the folder not made.
 **Run** (`runs/2026-11-25-subq-codec-turns-policy-app.txt`): `cargo tests` and clippy clean; the app's 47 tests;
 the fuzz target for 90 s, 1.5 million inputs, the two decoders never apart. The `phone-core` job of finding 70
-has since run on GitHub and passed.
-**Not run:** this build on a phone or on the rig (the outbox's turn and the parcel's order are on the rig's path).
+has since run on GitHub and passed. The rig, on a release build of this change, one recipe at a time:
+`store-forward`, `offline-payee`, `light-wallet` and `light-overlay` PASS (the first two write a parcel and run
+the outbox, with the wallet written before the parcel and the outbox under the wallet's turn);
+`dishonest-payer` INCONCLUSIVE as before, on the rig's own fault ("the reorganisation did not happen: A kept its
+branch").
+**Not run:** this build on a phone.
 No test for: the headers kept by `fetch_run_forward`, the parcel's order, `pay` with the policy gone, the app's
 `busy` given back, the offline payments' marks, a token's decimals held. The model's answers are kept outside
 the repository.

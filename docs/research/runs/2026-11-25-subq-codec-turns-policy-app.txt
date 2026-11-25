@@ -48,3 +48,15 @@ With each fix taken out in turn, its test:
 The app (TACHYS_HOST_CORE=target/debug ./gradlew :shared:desktopTest :shared:compileCommonMainKotlinMetadata): BUILD SUCCESSFUL; tests 47 skipped 0 failures 0
 
 cargo +nightly fuzz run peer_message -- -max_total_time=90: Done 1501625 runs in 91 second(s), no crash
+
+==== the rig (release build of 7b75658; peeryard rig.sh, ergo-6.0.8.jar and rig/out/ergo-6.0.8-boxproof.jar; one
+     recipe at a time, no build or test running beside it)
+(a first attempt started no recipe: the helper was given a relative scratch path and the probe node did not find
+ its configuration)
+store-forward    exit 0   [sf] verdict: PASS        (parcel written; "outbox done: 1 submitted, 0 refused"; the bad
+                                                    parcels refused: "0 submitted, 1 refused")
+offline-payee    exit 0   [op] verdict: PASS
+light-wallet     exit 0   [tachys] verdict: PASS
+light-overlay    exit 0   [overlay] verdict: PASS
+dishonest-payer  exit 3   [dp] verdict: INCONCLUSIVE: "[rig] HARNESS-FAIL the reorganisation did not happen: A kept
+                          its branch", as on 2026-11-25's earlier runs
