@@ -253,6 +253,9 @@ impl std::fmt::Display for ConnectionError {
 }
 impl std::error::Error for ConnectionError {}
 
+/// What a connection keeps of its buffer once a frame has been read out of it.
+const READ_BUF_KEPT: usize = 64 * 1024;
+
 /// A connection to a peer after the handshake: whole messages in and out.
 ///
 /// It keeps no clock of its own. Every read here is made under a time limit by whoever asks (`tokio::time::timeout`
@@ -279,6 +282,8 @@ impl Connection {
             match deserialize_frame(&self.magic, &self.read_buf) {
                 Ok(Some((frame, used))) => {
                     self.read_buf.drain(..used);
+                    // the room one large frame took is given back, not kept for as long as the connection lasts
+                    self.read_buf.shrink_to(READ_BUF_KEPT);
                     return Ok(frame);
                 }
                 Ok(None) => {}
@@ -870,4 +875,36 @@ pub fn deserialize_nipopow_proof(payload: &[u8]) -> Result<Vec<u8>, Malformed> {
         r.get_bytes(pad)?;
     }
     Ok(proof.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn the_room_a_large_frame_took_is_given_back_once_it_is_read() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let magic = [1, 0, 2, 4];
+        let peer = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            for payload in [vec![7u8; 2_000_000], vec![1, 2, 3]] {
+                let frame = MessageFrame { code: 33, payload };
+                s.write_all(&serialize_frame(&magic, &frame)).await.unwrap();
+            }
+            s
+        });
+        let mut c =
+            Connection::new_with_buffer(TcpStream::connect(addr).await.unwrap(), magic, vec![]);
+        assert_eq!(c.read_message().await.unwrap().payload.len(), 2_000_000);
+        assert_eq!(c.read_message().await.unwrap().payload, [1, 2, 3]);
+        // it held two megabytes for as long as the connection lasted
+        assert!(
+            c.read_buf.capacity() <= READ_BUF_KEPT,
+            "{} bytes kept",
+            c.read_buf.capacity()
+        );
+        drop(peer.await.unwrap());
+    }
 }

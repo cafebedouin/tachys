@@ -62,11 +62,14 @@ fun paymentStatus(p: JSONObject, w: WalletView): String = when {
     // the core's own verdict, read off the same proof as the balance
     w.sent[p.optString("tx")] != null -> w.sent.getValue(p.optString("tx")).let { (result, at) -> when (result) {
         "waiting" -> "Waiting to confirm"
-        "confirmed" -> "Confirmed · at least ${maxOf(1, w.provenAt - at + 1)} confirmation" + if (w.provenAt - at + 1 > 1) "s" else ""
+        // (with no height it was seen at, how many is not known: the count is left out, not made up from height 0)
+        "confirmed" -> if (at <= 0) "Confirmed" else "Confirmed · at least ${maxOf(1, w.provenAt - at + 1)} confirmation" + if (w.provenAt - at + 1 > 1) "s" else ""
         "spent elsewhere" -> "Failed: its coins were spent by another payment"
         // its coins are gone and so is everything it created: confirmed and since spent by the payee, or spent by something else; the proof cannot tell which
         "coins spent" -> "Its coins are spent, but what it paid is no longer there to prove. Check with the payee before paying again"
-        else -> "Not included in a block: its coins are back in this wallet"
+        "not included" -> "Not included in a block: its coins are back in this wallet"
+        // an outcome this build does not know is not one to put into words that say the coins are back
+        else -> "Settled as \"$result\", which this version of the app does not know. Update the app before paying again"
     } }
     p.optString("change").isNotEmpty() && p.optString("change") in w.expecting -> "Waiting to confirm"
     // no word from the core on it any more (it keeps the last twenty): not something to call confirmed

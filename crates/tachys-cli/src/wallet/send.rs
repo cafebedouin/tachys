@@ -957,9 +957,9 @@ pub(super) fn hand_over(
             Err(e) => return Err(format!("serialize: {e:?}").into()),
         };
         let parcel = serde_json::json!({ "tx_id": String::from(signed.id()), "tx_bytes": hex(&bytes), "tx_json": json });
-        if std::fs::write(&parcel_out, parcel.to_string()).is_err() {
-            return Err(format!("cannot write {parcel_out}").into());
-        }
+        // the wallet first, then the parcel, as a payment is noted as waiting before a node is sent it: a parcel
+        // written and a wallet not saved was a signed payment out in the world whose coins the wallet still counted
+        let before = w.clone();
         let mut expect: Vec<String> = w.expect.clone();
         expect.extend(change_ids.clone());
         for b in &spent {
@@ -968,6 +968,10 @@ pub(super) fn hand_over(
         w.expect = expect;
         note_pending(&mut w, &signed, &json);
         c.save(&w)?;
+        if std::fs::write(&parcel_out, parcel.to_string()).is_err() {
+            c.save(&before)?;
+            return Err(format!("cannot write {parcel_out}").into());
+        }
         crate::out::set("parcel", &parcel_out);
         crate::out::set("tx_bytes", hex(&bytes));
         say!("parcel written to {parcel_out} ({} B of transaction); hand it to any wallet that can reach the network", bytes.len());

@@ -696,6 +696,7 @@ fn an_agent_can_get_a_wallet_and_learn_what_to_do_without_the_network() {
 #[test]
 fn an_agent_command_answers_in_one_shape_whatever_happens() {
     let st = dir("shapes");
+    let (not_hex, zeros) = ("g".repeat(64), "0".repeat(64));
     // every agent answer: one object, `v`, and `ok` true exactly when the exit code is 0
     for args in [
         vec!["recipes"],
@@ -734,6 +735,18 @@ fn an_agent_command_answers_in_one_shape_whatever_happens() {
         ),
         (
             vec!["accept", "--state", &st, "--receipt", "short"],
+            2,
+            "misuse",
+        ),
+        // 64 letters that are not hex are not an id; and a receipt that is not one beside a transaction that is
+        // used to pass, and then wait on the receipt
+        (
+            vec!["accept", "--state", &st, "--receipt", &not_hex],
+            2,
+            "misuse",
+        ),
+        (
+            vec!["wait", "--state", &st, "--receipt", "short", "--tx", &zeros],
             2,
             "misuse",
         ),

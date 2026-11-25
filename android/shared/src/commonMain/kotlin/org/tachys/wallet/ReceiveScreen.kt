@@ -37,8 +37,8 @@ fun Receive(core: Core, w: WalletView, busy: Boolean, check: (String, (String) -
         val at = box?.optInt("height")?.toString() ?: "?"
         result = when {
             state == "proven" && conf >= 1 -> {
-                val known = core.payments().any { it.optString("dir") == "in" && it.optString("receipt") == id }
-                if (!known) core.remember("in", "payment", "", id, why)
+                val known = core.payments(w.dir).any { it.optString("dir") == "in" && it.optString("receipt") == id }
+                if (!known) core.remember("in", "payment", "", id, why, dir = w.dir)
                 (if (known) "Already in this wallet" else "Accepted") + ": proven unspent at block $at under the tip the peers agree on, and it pays this wallet. Confirmations: at least $conf." +
                     (if (conf < 3) " For a large payment, check again after a few more blocks." else "") + if (why.isNotEmpty()) "\nPurpose: $why" else ""
             }
@@ -54,13 +54,13 @@ fun Receive(core: Core, w: WalletView, busy: Boolean, check: (String, (String) -
         if (rc.tx.isNotEmpty()) scope.launch {
             // an offline payment: keep the signed transaction; it is a promise until a sync proves it
             // (it writes the wallet file, so it waits its turn behind a sync of this wallet: off the thread that draws)
-            val r = withContext(background) { core.promise(rc.tx) }
+            val r = withContext(background) { core.promise(rc.tx, w.dir) }
             val j = try { JSONObject(r) } catch (e: Exception) { null }
             val box = j?.optJSONArray("promised")?.optString(0) ?: ""
             result = if (box.length != 64) (j?.optString("error")?.takeIf { it.isNotEmpty() } ?: "not a payment to this wallet") else {
                 val erg = shown(j!!.optLong("nanoerg"), 9)
                 val more = when (j.optInt("tokens")) { 0 -> ""; 1 -> " and a token"; else -> " and tokens" }
-                core.remember("in", "$erg ERG$more", "", box, rc.purpose, state = "promised")
+                core.remember("in", "$erg ERG$more", "", box, rc.purpose, state = "promised", dir = w.dir)
                 "Promised: $erg ERG$more. Not on chain yet, so not yours yet: the payer could still spend these coins elsewhere. This $device will submit it on its next sync and add it once proven." + if (rc.purpose.isNotEmpty()) "\nPurpose: ${rc.purpose}" else ""
             }
         } else if (rc.box.length == 64) run(rc.box, rc.purpose)

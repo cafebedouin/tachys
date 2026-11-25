@@ -541,7 +541,12 @@ pub async fn fetch_run_forward(
         } else if frame.code == CODE_MODIFIER {
             if let Ok(data) = deserialize_modifiers(&frame.payload) {
                 if data.type_id == HEADER_TYPE {
-                    got.extend(data.modifiers);
+                    // only what was asked for is kept: a peer cannot make this hold more than three batches
+                    got.extend(
+                        data.modifiers
+                            .into_iter()
+                            .filter(|(id, _)| batches.iter().any(|ids| ids.contains(id))),
+                    );
                 }
             }
             for ids in &batches {

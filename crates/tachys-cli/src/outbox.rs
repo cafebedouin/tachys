@@ -42,6 +42,14 @@ pub(crate) async fn outbox(args: &[String]) -> crate::out::Ended {
         ));
     }
     let dir = format!("{state}/outbox");
+    // The held payments are files the wallet's own commands also write, under their turn (`wallet promise` adds one,
+    // a sync notes on one which coins it has seen and moves one out): this command reads each, asks a node and writes
+    // it back, so it takes the same turn for as long as it runs, where it used to take it only to void a promise.
+    let _turn = if std::path::Path::new(&dir).is_dir() {
+        Some(crate::util::turn(&state).map_err(|e| crate::out::Fail::new(1, e))?)
+    } else {
+        None
+    };
     let files: Vec<_> = std::fs::read_dir(&dir)
         .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
         .unwrap_or_default();
@@ -167,13 +175,15 @@ pub(crate) async fn outbox(args: &[String]) -> crate::out::Ended {
                         Some(end) => {
                             say!("  {id} refused ({code}): {why}; {end}; dropped");
                             dropped += 1;
-                            let _ = std::fs::remove_file(f);
+                            // the wallet is told first: with the file gone and the wallet not told, nothing was
+                            // left to say why its boxes never come
                             if let Some(tx) = v["tx_bytes"].as_str().and_then(unhex).and_then(|b| {
                                 ergo_lib::chain::transaction::Transaction::sigma_parse_bytes(&b)
                                     .ok()
                             }) {
                                 void_promised(&state, &tx, end);
                             }
+                            let _ = std::fs::remove_file(f);
                         }
                         None if refused >= 20 && !held_for_us => {
                             // not deleted: a node can refuse on purpose. It leaves the queue and stays on disk.

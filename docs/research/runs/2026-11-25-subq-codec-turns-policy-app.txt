@@ -1,0 +1,50 @@
+An outside model's reading of findings 70 to 72 (finding 73). 2026-11-25 UTC. Tree: main at 0d7fd6a, as pushed.
+
+The four calls (tools/api-seat of the ergo_logic repository; the answers are kept outside this repository):
+  part 1: 12 files, 258170 chars; model subq-savant-1.4; data-policy-sent: {"store": false}; finish stop; elapsed-s: 142.8; "completion_tokens": 60125 "prompt_tokens": 89914 
+  part 2: 12 files, 262225 chars; model subq-savant-1.4; data-policy-sent: {"store": false}; finish stop; elapsed-s: 114.2; "completion_tokens": 43758 "prompt_tokens": 89883 
+  part 3: 6 files, 160830 chars; model subq-savant-1.4; data-policy-sent: {"store": false}; finish stop; elapsed-s: 127.1; "completion_tokens": 50943 "prompt_tokens": 54435 
+  part 4: 27 files, 196178 chars; model subq-savant-1.4; data-policy-sent: {"store": false}; finish stop; elapsed-s: 268.2; "completion_tokens": 87511 "prompt_tokens": 63666 
+
+Claims: 8 (codec), 9 (turn and writes), 8 (policy, pay, nodes), 12 (app) = 37.
+
+cargo tests (after the changes), every 'test result' line:
+      7 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+      1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+      1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.09s
+      1 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 13.07s
+      1 test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+      1 test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.77s
+      1 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+      1 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 41.28s
+      1 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.27s
+      1 test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 295 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 24.66s
+      1 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.45s
+      1 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+      1 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.19s
+      1 test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.26s
+      1 test result: ok. 473 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+      1 test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 31.46s
+      1 test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.26s
+      1 test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+      1 test result: ok. 69 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 13.08s
+      1 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 37.14s
+      1 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.88s
+      1 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.73s
+      1 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 79.82s
+
+With each fix taken out in turn, its test:
+  nodes::tests::a_remembered_list_that_names_a_host_both_ways_is_used_the_sealed_way_only ... FAILED
+  util::tests::a_file_that_is_a_link_is_written_where_it_leads_and_stays_a_link ... FAILED
+  wire::tests::the_room_a_large_frame_took_is_given_back_once_it_is_read ... FAILED
+  a_command_that_only_reads_the_wallet_does_not_wait_for_one_that_writes ... FAILED (the outbox did not wait)
+  CoreTest > aWalletIsMadeAfterAChainHasBeenAgreedOnAndIsGivenIt FAILED: java.io.FileNotFoundException at CoreTest.kt:59
+
+The app (TACHYS_HOST_CORE=target/debug ./gradlew :shared:desktopTest :shared:compileCommonMainKotlinMetadata): BUILD SUCCESSFUL; tests 47 skipped 0 failures 0
+
+cargo +nightly fuzz run peer_message -- -max_total_time=90: Done 1501625 runs in 91 second(s), no crash

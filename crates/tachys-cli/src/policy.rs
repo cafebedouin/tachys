@@ -42,6 +42,73 @@ pub fn present(state: &str) -> bool {
     std::path::Path::new(&path(state)).exists()
 }
 
+/// A policy file's text as JSON, with a name written twice in one object refused: a JSON reader keeps the last of
+/// two, so `"allowed_payees": ["9friend"], "allowed_payees": []` would be a policy with no list of payees to whoever
+/// reads it here and one with a list to whoever reads its first lines.
+pub(crate) fn read(text: &str) -> Result<serde_json::Value, String> {
+    struct Once(serde_json::Value);
+    impl<'de> serde::Deserialize<'de> for Once {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = serde_json::Value;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("JSON")
+                }
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut all = vec![];
+                    while let Some(Once(v)) = a.next_element()? {
+                        all.push(v);
+                    }
+                    Ok(all.into())
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut all = serde_json::Map::new();
+                    while let Some(k) = a.next_key::<String>()? {
+                        let Once(v) = a.next_value()?;
+                        if all.contains_key(&k) {
+                            return Err(serde::de::Error::custom(format!(
+                                "it names \"{}\" twice",
+                                crate::util::clip(&k, 40)
+                            )));
+                        }
+                        all.insert(k, v);
+                    }
+                    Ok(all.into())
+                }
+            }
+            d.deserialize_any(V).map(Once)
+        }
+    }
+    serde_json::from_str::<Once>(text)
+        .map(|o| o.0)
+        .map_err(|e| e.to_string())
+}
+
 /// The rules a policy file may name.
 const KEYS: &[&str] = &[
     "max_per_payment_nanoerg",
@@ -60,6 +127,11 @@ pub fn check(policy: &serde_json::Value, log: &str, ask: &Ask, now_s: u64) -> Re
     // otherwise be a policy with no list of payees, which is one that lets anyone be paid
     if let Some(k) = named.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!("the policy names \"{}\", which is not a rule this build knows ({}); nothing is signed while it is there", crate::util::clip(k, 40), KEYS.join(", ")));
+    }
+    // a rule written as null is neither a limit nor a list: for the payees it would read as "anyone", which is not
+    // what whoever wrote it there can be taken to have meant
+    if let Some((k, _)) = named.iter().find(|(_, v)| v.is_null()) {
+        return Err(format!("the policy's {k} is null: give it a value or leave it out; nothing is signed while it is there"));
     }
     let limit = |k: &str| -> Result<u64, String> {
         match &policy[k] {
@@ -161,9 +233,14 @@ pub fn reserve(state: &str, ask: &Ask, dry: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let policy: serde_json::Value = std::fs::read_to_string(path(state))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .ok_or("the policy file cannot be read; nothing is signed while it is in that state")?;
+        .map_err(|e| e.to_string())
+        .and_then(|t| read(&t))
+        .map_err(|e| {
+            format!(
+                "the policy file cannot be read ({}); nothing is signed while it is in that state",
+                crate::util::clip(&e, 120)
+            )
+        })?;
     let lp = log_path(state);
     let mut f = std::fs::OpenOptions::new().read(true).append(true).open(&lp)
         .map_err(|_| format!("there is a policy but no payments log at {lp}; create an empty one beside the policy (the daily limit is counted from it)"))?;
@@ -315,6 +392,43 @@ mod tests {
         )
         .is_err());
         assert!(check(&serde_json::json!([]), "", &ask(1), NOW).is_err());
+    }
+
+    #[test]
+    fn a_policy_that_names_a_rule_twice_or_gives_one_as_null_allows_nothing() {
+        // the reader a policy used to go through keeps the last of two: this one was a policy with no list of payees
+        let twice = r#"{"max_per_payment_nanoerg":1000000,"max_per_payment_nanoerg":1000000000,
+            "max_per_day_nanoerg":1000000000,"allowed_payees":["9friend"],"allowed_payees":[]}"#;
+        let e = read(twice).unwrap_err();
+        assert!(e.contains("\"max_per_payment_nanoerg\" twice"), "{e}");
+        // and inside a rule, where a token's limit could be written twice
+        let e = read(r#"{"token_limits":{"aa":{"per_day":1,"per_day":9}}}"#).unwrap_err();
+        assert!(e.contains("\"per_day\" twice"), "{e}");
+        // a policy with each name once reads as it always did
+        assert_eq!(read(&policy().to_string()).unwrap(), policy());
+        // null for the payees read as "anyone"
+        let mut p = policy();
+        p["allowed_payees"] = serde_json::Value::Null;
+        let e = check(&p, "", &ask(1), NOW).unwrap_err();
+        assert!(e.contains("allowed_payees is null"), "{e}");
+        // through the file, as a signature is held to it
+        let st = std::env::temp_dir().join(format!("tachys-policy-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&st);
+        std::fs::create_dir_all(&st).unwrap();
+        let st = st.to_string_lossy().to_string();
+        std::fs::write(path(&st), twice).unwrap();
+        std::fs::write(log_path(&st), "").unwrap();
+        let e = reserve(&st, &ask(1), false).unwrap_err();
+        assert!(
+            e.contains("twice") && e.contains("nothing is signed"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(log_path(&st)).unwrap(),
+            "",
+            "and nothing was logged"
+        );
+        let _ = std::fs::remove_dir_all(&st);
     }
 
     #[test]

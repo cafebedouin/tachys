@@ -1578,3 +1578,90 @@ the result (the coins gone from that wallet, 0.001 ERG left, in a block three la
 **Not run:** a signing request, and testnet, on the phone. The
 vendored codec is the measure here, not the reference node: where the two differ, this one differs with it. The
 fuzzing was minutes, not days.
+
+## 73. A second reading by an outside model: findings 70 to 72; what held, and what changed
+
+**What was done.** The tree as pushed to `main` was given to the outside model of finding 69 (`subq-savant-1.4`,
+through its API with retention off; no tools, nothing but the files), blind, in four calls of one question each:
+the wallet's own codec beside the vendored one; the turn at a wallet and the whole-file writes; the policy, `pay`
+and the node list; the app's shared code. About 300000 tokens in, all four answered. They made 37 claims. Each was
+checked against the code, and where it could be, by a test, before anything was changed. No person has read any of
+this.
+
+**What held, and was changed.**
+- In the app no wallet could be made, watched or restored once a first sync had left a chain to copy: the copy
+  went into the new wallet's folder before the folder was made, and failed (`FileNotFoundException`, seen in a
+  test written for it). The folder is made first. It was not met on the phones; whether their wallets were all made before a sync, or
+  before the shared code, was not looked into.
+- Work asked for one wallet read which wallet was chosen again after its sync of the chain, seconds later: with
+  another chosen meanwhile, a payment asked for from one was signed by the other, where one secret opens both (two
+  wallets behind the screen lock). Send, a signing request, a receipt, consolidation, a new address, a name and a
+  promise now keep to the wallet they were asked for, and the wallet that pays or signs cannot be stepped past
+  while work is under way.
+- The screens' one turn (`busy`) stayed taken if the work failed, and nothing could be started again. It is given
+  back whatever becomes of the work.
+- One offline payment going out marked every waiting one as sent in the app's history. They are marked when none
+  is left waiting.
+- A payment settled with a result the app has no words for read "Not included: its coins are back", and one with
+  no height read as confirmed 107 times. The core writes neither today; the first now says it is not known, the
+  second says "Confirmed".
+- A token a node says has 2147483648 decimal places stopped the screens that show it. What a node reports is held
+  between 0 and 30.
+- A policy that names a rule twice was read by its last value (`"allowed_payees": ["9friend"], "allowed_payees":
+  []` let anyone be paid), and `"allowed_payees": null` read as no list. Both are refused whole, as an unknown
+  rule is.
+- `pay` went on if the policy file vanished between its two looks at it. `wait --receipt` with 63 letters beside
+  a `--tx` waited on the receipt and never looked at the transaction; 64 letters that are not hex passed as an
+  id. Both are misuse now.
+- A node list remembered by an earlier build could name a host at both `http` and `https` and was used as it
+  stood while recent. It is put through the same rule as a new one.
+- A wallet file that is a link was read through the link and written over it: `wallet encrypt` reported the
+  phrase sealed and left it in plain text at the other end. A whole-file write now goes where the link leads.
+- `outbox` wrote the held payments with no turn at the wallet, beside a sync that writes them under one. It takes
+  the turn for as long as it runs, and tells the wallet a promise is void before it removes the file, not after.
+- An offline payment's parcel was written before the wallet noted the payment: with the wallet not saved, a
+  signed payment was out and its coins still counted. The wallet is written first and put back if the parcel
+  cannot be.
+- A peer answering a request for headers could have every header it sent kept, asked for or not, for as long as
+  the wait lasted (`fetch_run_forward`). Only what was asked for is kept. A connection kept the room its largest
+  frame had taken (up to 8 MB) for as long as it lasted, where the vendored one gave it back; it does again.
+- The fuzz target said it compared the two decoders and, for a frame, compared nothing; for a handshake it
+  compared four fields, and for sync info the headers run together. It compares the frame (but for the one
+  documented difference), the whole handshake as each writes it out again, and the headers one by one. The
+  differential test's rounds never reached a decoder with one more than the most (neither writer will write
+  that): written by hand now, 401 ids and 51 headers are refused by both.
+
+**What did not hold.**
+- That `put_i32` writes ten bytes where the node writes five (the reviewer was unsure, and had not the vendored
+  number code): the vendored writer writes the same ten, held by a test; the node's own code was not read here.
+- That a turn can deadlock on two spellings of one directory, or miss its deadline on another thread: a call
+  names a directory one way, and a command runs on the thread that set the deadline (by reading).
+- That the app's own network option is overridden when old phrases are sealed: the core reads the first of two.
+  That a signed request can come back `queued`: it needs the network to be read at all. That a payment whose
+  outcome is unknown is not under Pending: the core lists it as waiting.
+- That scanning an address on Send should clear an amount already typed, and that a phrase being restored should
+  be hidden as it is typed: both are as meant (the maintainer has not been asked).
+- That the daily limit trusts the clock and the log: so `agents.md` says; the agent must not be the wallet's user.
+
+**Known and left** (`roadmap.md`): `outbox --peer` removing a payment a node has only asked for; `pay` not
+itself refusing a second payment after `outcome_unknown`; a held payment that cannot be read leaving its boxes
+expected; the mark for a wallet's own password; `last-tx.json` holding the last signed transaction after a node
+refused it (as it does after signing with no `--broadcast`); the directory synced after a write only on Unix,
+and a failure of that not reported; the modifiers limit above the frame limit, as in the vendored codec.
+
+**Tests.** `a_policy_that_names_a_rule_twice_or_gives_one_as_null_allows_nothing`,
+`a_remembered_list_that_names_a_host_both_ways_is_used_the_sealed_way_only`,
+`a_file_that_is_a_link_is_written_where_it_leads_and_stays_a_link`,
+`the_room_a_large_frame_took_is_given_back_once_it_is_read`; the outbox added to
+`a_command_that_only_reads_the_wallet_does_not_wait_for_one_that_writes`; two cases of misuse in `cli.rs`; the
+counts over the most in `a_count_a_peer_gives_makes_room_for_no_more_than_the_bytes_it_sent`. In the app:
+`aWalletIsMadeAfterAChainHasBeenAgreedOnAndIsGivenIt`, `workAskedForOneWalletStaysWithItWhenAnotherIsChosenMeanwhile`,
+two cases in `aPaymentSentIsSaidToStandWhereTheWalletFileSaysItStands`. The first four Rust tests and the outbox
+case were each seen to fail with the fix taken out, and the app's first with the folder not made.
+**Run** (`runs/2026-11-25-subq-codec-turns-policy-app.txt`): `cargo tests` and clippy clean; the app's 47 tests;
+the fuzz target for 90 s, 1.5 million inputs, the two decoders never apart. The `phone-core` job of finding 70
+has since run on GitHub and passed.
+**Not run:** this build on a phone or on the rig (the outbox's turn and the parcel's order are on the rig's path).
+No test for: the headers kept by `fetch_run_forward`, the parcel's order, `pay` with the policy gone, the app's
+`busy` given back, the offline payments' marks, a token's decimals held. The model's answers are kept outside
+the repository.

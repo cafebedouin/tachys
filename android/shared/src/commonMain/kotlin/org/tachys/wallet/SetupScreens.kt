@@ -159,7 +159,7 @@ fun Config(core: Core, w: WalletView, guard: Guard, onChanged: () -> Unit, onRem
         }
         if (!w.readOnly) {
             Spacer(Modifier.height(10.dp))
-            Pill("Add an address", Bg, Color.White, Modifier.fillMaxWidth()) { guard.open("Add an address to ${w.name}", false) { pass, why -> if (pass == null) msg = why else scope.launch { val r = withContext(background) { core.addAddress(pass) }; msg = if (r.startsWith("address ")) "" else r.lines().lastOrNull { it.isNotBlank() } ?: "failed"; onChanged() } } }
+            Pill("Add an address", Bg, Color.White, Modifier.fillMaxWidth()) { guard.open("Add an address to ${w.name}", false) { pass, why -> if (pass == null) msg = why else scope.launch { val r = withContext(background) { core.addAddress(pass, w.dir) }; msg = if (r.startsWith("address ")) "" else r.lines().lastOrNull { it.isNotBlank() } ?: "failed"; onChanged() } } }
             Text("Every address belongs to the same seed phrase. The balance counts them all; change returns to the main address.", color = Dim, fontSize = 12.sp)
         }
     }
@@ -168,7 +168,7 @@ fun Config(core: Core, w: WalletView, guard: Guard, onChanged: () -> Unit, onRem
         Spacer(Modifier.height(8.dp))
         Field(name, "wallet name", words = true) { name = it.take(40) }
         Spacer(Modifier.height(10.dp))
-        Pill("Save name", Bg, Color.White, Modifier.fillMaxWidth()) { scope.launch { withContext(background) { core.rename(name) }; onChanged() } }
+        Pill("Save name", Bg, Color.White, Modifier.fillMaxWidth()) { scope.launch { withContext(background) { core.rename(name, w.dir) }; onChanged() } }
     }
     if (!w.readOnly) CardBox {
         Pill(if (pub.isEmpty()) "Display public key" else "Hide public key", Bg, Color.White, Modifier.fillMaxWidth()) {

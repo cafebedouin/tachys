@@ -92,8 +92,8 @@ fun Boxes(core: Core, w: WalletView, busy: Boolean, consolidate: ((String) -> Un
                 consolidate { r ->
                     val j = try { JSONObject(r) } catch (e: Exception) { null }
                     result = when (j?.optString("state")) {
-                        "sent" -> { core.remember("out", "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx")); "Sent. The new box shows here once it is in a block; until then these boxes are held for it (see Pending)." }
-                        "unsure" -> { core.remember("out", "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx")); "Signed, but the node did not answer, so it may or may not have gone out. The next sync will settle it. Do not consolidate again until then." }
+                        "sent" -> { core.remember("out", "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx"), dir = w.dir); "Sent. The new box shows here once it is in a block; until then these boxes are held for it (see Pending)." }
+                        "unsure" -> { core.remember("out", "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx"), dir = w.dir); "Signed, but the node did not answer, so it may or may not have gone out. The next sync will settle it. Do not consolidate again until then." }
                         else -> j?.optString("error")?.takeIf { it.isNotEmpty() } ?: r.lines().lastOrNull { it.isNotBlank() } ?: "not sent"
                     }
                 }

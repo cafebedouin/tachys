@@ -275,14 +275,17 @@ pub(crate) fn find(state: &str, refresh: bool) -> Result<Vec<Found>, String> {
     let (at, known) = remembered(state);
     if !refresh && !known.is_empty() {
         if now_ms().saturating_sub(at) < KEEP_MS {
-            return Ok(known
-                .into_iter()
-                .map(|url| Found {
-                    url,
-                    height: 0,
-                    ms: 0,
-                })
-                .collect());
+            // (a list remembered by a build before finding 70 may name a host both ways: the sealed way alone is kept)
+            return Ok(one_way_in(
+                known
+                    .into_iter()
+                    .map(|url| Found {
+                        url,
+                        height: 0,
+                        ms: 0,
+                    })
+                    .collect(),
+            ));
         }
         let still = look_at_all(&known, tip);
         if still.len() >= 2 {
@@ -411,6 +414,25 @@ mod tests {
             f("https://203.0.113.9", 90),
         ];
         assert_eq!(one_way_in(found).len(), 2);
+    }
+
+    #[test]
+    fn a_remembered_list_that_names_a_host_both_ways_is_used_the_sealed_way_only() {
+        // a list written by a build that kept both: used as it stood for as long as it was recent
+        let st = std::env::temp_dir().join(format!("tachys-nodes-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&st);
+        std::fs::create_dir_all(&st).unwrap();
+        let st = st.to_string_lossy().to_string();
+        let v = serde_json::json!({ "at": now_ms(), "network": net().name, "nodes": [
+            { "url": "http://api.example.org" }, { "url": "http://203.0.113.9:9053" }, { "url": "https://api.example.org" } ] });
+        std::fs::write(format!("{st}/nodes.json"), v.to_string()).unwrap();
+        let urls: Vec<String> = find(&st, false)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.url)
+            .collect();
+        assert_eq!(urls, ["http://203.0.113.9:9053", "https://api.example.org"]);
+        let _ = std::fs::remove_dir_all(&st);
     }
 
     #[test]

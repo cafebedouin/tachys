@@ -753,6 +753,47 @@ fn a_count_a_peer_gives_makes_room_for_no_more_than_the_bytes_it_sent() {
             "{len}, by the vendored codec"
         );
     }
+    // one more than there may be, all of them sent: what the round above cannot make, since neither writer will
+    // write it. 401 ids, no modifiers at all, 51 headers: refused by both; the most there may be, taken by both
+    for (n, taken) in [(400usize, true), (401, false)] {
+        let mut w = Writer::new();
+        w.put_u8(101);
+        w.put_u32(n as u32);
+        w.put_bytes(&vec![5u8; 32 * n]);
+        let data = w.result();
+        assert_eq!(deserialize_inv(&data).is_ok(), taken, "{n} ids");
+        assert_eq!(
+            vm::deserialize_inv(&data).is_ok(),
+            taken,
+            "{n} ids, vendored"
+        );
+    }
+    let mut w = Writer::new();
+    w.put_u8(101);
+    w.put_u32(0);
+    let data = w.result();
+    assert_eq!(
+        deserialize_modifiers(&data).is_ok(),
+        vm::deserialize_modifiers(&data).is_ok(),
+        "no modifiers"
+    );
+    for (n, taken) in [(50usize, true), (51, false)] {
+        let mut w = Writer::new();
+        w.put_u16(0);
+        w.put_u8(0xFF);
+        w.put_u8(n as u8);
+        for _ in 0..n {
+            w.put_u16(3);
+            w.put_bytes(&[1, 2, 3]);
+        }
+        let data = w.result();
+        assert_eq!(deserialize_sync_info(&data).is_ok(), taken, "{n} headers");
+        assert_eq!(
+            vm::deserialize_sync_info(&data).is_ok(),
+            taken,
+            "{n} headers, vendored"
+        );
+    }
     // a proof likewise
     let mut w = Writer::new();
     w.put_u32(1_900_000);

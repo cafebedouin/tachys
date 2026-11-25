@@ -50,11 +50,14 @@ private fun Screens(core: Core, opened: String, guard: Guard, locked: Boolean, u
     val scope = rememberCoroutineScope()
     fun refresh() { wallets = core.views(); sel = core.sel }
     fun pick(dir: String) { core.sel = dir; sel = core.sel }
+    /** The next wallet in turn, for the screens that pay or sign; not while work is under way for the one shown. */
+    fun next() { if (!busy) pick(wallets[(wallets.indexOfFirst { it.dir == sel } + 1) % wallets.size].dir) }
     fun io(label: String, work: () -> String, done: (String) -> Unit = {}) {
         // taken before the work is queued, not inside it: two taps in a row must not both get through
         if (busy) return
         busy = true
-        scope.launch { status = label; val r = withContext(background) { work() }; refresh(); busy = false; done(r) }
+        // (`busy` is given back whatever becomes of the work: left set by a failure, nothing could be started again)
+        scope.launch { status = label; val r = try { withContext(background) { work() }.also { refresh() } } finally { busy = false }; done(r) }
     }
     fun sync() = io("syncing…", { core.sync() }) { status = if (it == "ok") "synced just now" else it }
     LaunchedEffect(Unit) { sync() }
@@ -117,28 +120,28 @@ private fun Screens(core: Core, opened: String, guard: Guard, locked: Boolean, u
                 screen == Screen.Add || w == null -> AddWallet(core, guard) { refresh(); status = "not synced yet"; screen = Screen.List; sync() }
                 screen == Screen.Config -> key(w.dir) { Config(core, w, keyed, { refresh() }) { refresh(); screen = Screen.List } }
                 screen == Screen.Pending -> Pending(core, w)
-                screen == Screen.Boxes -> Boxes(core, w, busy) { show -> keyed.open("Consolidate ${w.name}", true) { pass, why -> if (pass == null) show(why) else io("consolidating…", { core.consolidate(pass) }) { r -> status = "synced just now"; show(r) } } }
+                screen == Screen.Boxes -> Boxes(core, w, busy) { show -> keyed.open("Consolidate ${w.name}", true) { pass, why -> if (pass == null) show(why) else io("consolidating…", { core.consolidate(pass, w.dir) }) { r -> status = "synced just now"; show(r) } } }
                 screen == Screen.Detail -> Detail(core, w, { screen = Screen.Boxes }) { screen = Screen.Pending }
-                screen == Screen.Receive -> Receive(core, w, busy) { ids, show -> io("checking receipt…", { core.receive(ids) }) { r -> status = "synced just now"; show(r) } }
+                screen == Screen.Receive -> Receive(core, w, busy) { ids, show -> io("checking receipt…", { core.receive(ids, w.dir) }) { r -> status = "synced just now"; show(r) } }
                 screen == Screen.Request -> {
                     // with several wallets, say which one is being asked to sign; tap to step through them
-                    if (wallets.size > 1) CardBox({ pick(wallets[(wallets.indexOfFirst { it.dir == sel } + 1) % wallets.size].dir) }) {
+                    if (wallets.size > 1) CardBox({ next() }) {
                         Text("Signing with", color = Dim, fontSize = 13.sp)
                         Text(w.name + (if (w.readOnly) "  (read-only)" else "") + "  ▾", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     }
                     key(w.dir) { Request(core, requestCode, busy, { code -> requestCode = code }) { code, sign, show ->
-                        if (!sign) io("reading request…", { core.request(code, null) }) { r -> status = "synced just now"; show(r) }
-                        else keyed.open("Sign with ${w.name}", true) { pass, why -> if (pass == null) show("request refused: $why") else io("signing…", { core.request(code, pass) }) { r -> status = "synced just now"; show(r) } }
+                        if (!sign) io("reading request…", { core.request(code, null, w.dir) }) { r -> status = "synced just now"; show(r) }
+                        else keyed.open("Sign with ${w.name}", true) { pass, why -> if (pass == null) show("request refused: $why") else io("signing…", { core.request(code, pass, w.dir) }) { r -> status = "synced just now"; show(r) } }
                     } }
                 }
                 screen == Screen.Send -> {
                     // with several wallets, say which one pays; tap to step through them
-                    if (wallets.size > 1) CardBox({ pick(wallets[(wallets.indexOfFirst { it.dir == sel } + 1) % wallets.size].dir) }) {
+                    if (wallets.size > 1) CardBox({ next() }) {
                         Text("Paying from", color = Dim, fontSize = 13.sp)
                         Text(w.name + (if (w.readOnly) "  (read-only)" else "") + "  ▾", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     }
                     Send(core, w, busy, payTo) { to, nano, tokens, feeToken, feeMax, show ->
-                    keyed.open("Send from ${w.name}", true) { pass, why -> if (pass == null) show(why) else io("sending…", { core.send(to, nano, tokens, feeToken, feeMax, pass) }) { r -> status = "synced just now"; show(r) } }
+                    keyed.open("Send from ${w.name}", true) { pass, why -> if (pass == null) show(why) else io("sending…", { core.send(to, nano, tokens, feeToken, feeMax, pass, w.dir) }) { r -> status = "synced just now"; show(r) } }
                     }
                 }
                 else -> {

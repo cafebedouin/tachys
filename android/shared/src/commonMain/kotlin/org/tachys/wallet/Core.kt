@@ -75,7 +75,9 @@ class Core(val on: Platform) {
     val state get() = path(sel)
     // the agreed chain tip is fetched once and shared by every wallet
     private val chain get() = path("chain-$net")
-    private fun seedChain(dir: String) { FileAt(chain).listFiles()?.forEach { f -> if (f.isFile) f.copyTo(FileAt(path(dir), f.name)) } }
+    // (the folder is made first: a wallet about to be made has none yet, and the copy into it failed, so that no
+    // wallet could be added once a first sync had left a chain to copy)
+    private fun seedChain(dir: String) { FileAt(path(dir)).mkdirs(); FileAt(chain).listFiles()?.forEach { f -> if (f.isFile) f.copyTo(FileAt(path(dir), f.name)) } }
     private fun fresh() = "st-$net-${now()}"
     // REST nodes for box proofs, broadcast and token names. "auto": the core finds usable ones (well-known nodes and,
     // if those are too few, nodes their peers advertise) and falls back from one to the next; the user may name one instead
@@ -98,7 +100,7 @@ class Core(val on: Platform) {
     }
     // names a node reported once and the core stored: shown with a mark
     private fun reported(dir: String = sel): Map<String, Pair<String, Int>> = try {
-        JSONObject(FileAt(path(dir), "tokens.json").readText()).let { o -> o.keys().asSequence().associateWith { k -> o.getJSONObject(k).let { it.optString("name") to it.optInt("decimals") } } }
+        JSONObject(FileAt(path(dir), "tokens.json").readText()).let { o -> o.keys().asSequence().associateWith { k -> o.getJSONObject(k).let { it.optString("name") to it.optInt("decimals").coerceIn(0, 30) } } }
     } catch (e: Exception) { mapOf() }
 
     fun run(vararg args: String): String = exec(listOf(), *args)
@@ -184,8 +186,8 @@ class Core(val on: Platform) {
         if (done) sel = d else if (same == null) FileAt(path(d)).deleteRecursively()
         return if (done) OK else failed(a, own)
     }
-    fun rename(name: String) = run("wallet", "name", "--state", state, "--name", name.ifBlank { "Wallet" })
-    fun addAddress(pass: String) = sealed(pass, "wallet", "address", "--state", state, "--add")
+    fun rename(name: String, dir: String = sel) = run("wallet", "name", "--state", path(dir), "--name", name.ifBlank { "Wallet" })
+    fun addAddress(pass: String, dir: String = sel) = sealed(pass, "wallet", "address", "--state", path(dir), "--add")
     /** The extended public key, or "! " and the reason there is none. */
     fun pubkey(pass: String): String = sealedAsk(pass, "wallet", "pubkey", "--state", state).let { a -> textOf(a, "base58") ?: ("! " + failed(a)) }
     /** The seed phrase, or "! " and the reason it cannot be shown. */
@@ -219,9 +221,13 @@ class Core(val on: Platform) {
         return if (ok) "ok" else "tip agreed; boxes not proven"
     }
     /** Checks a receipt. The answer is the core's JSON object (its `checked` list says what the proof showed for each box), or a sentence if there is none. */
-    fun receive(ids: String): String { if (!tips()) return "no agreed tip"; return ask(listOf(), "wallet", "receive", "--state", state, "--node", node, "--ids", ids).let { it.json?.toString() ?: it.error } }
+    // (These take the wallet they are for when they are asked, `dir`, and keep to it: each runs for seconds, a sync of
+    // the chain first, and the wallet chosen on the screens can change meanwhile. Read again after the sync, a payment
+    // asked for from one wallet was signed by the one chosen since, where one password opens both.)
+    fun receive(ids: String, dir: String = sel): String { val state = path(dir); if (!tips()) return "no agreed tip"; return ask(listOf(), "wallet", "receive", "--state", state, "--node", node, "--ids", ids).let { it.json?.toString() ?: it.error } }
     /** Sends now if the network answers; otherwise signs the payment and leaves it waiting (the answer then starts with QUEUED). */
-    fun send(to: String, nano: Long, tokens: List<Pair<TokenLine, Long>>, feeToken: TokenLine?, feeMax: Long, pass: String): String {
+    fun send(to: String, nano: Long, tokens: List<Pair<TokenLine, Long>>, feeToken: TokenLine?, feeMax: Long, pass: String, dir: String = sel): String {
+        val state = path(dir)
         // ERG if any was asked for (with none, the core gives the tokens' box the least it may hold); the first token, then the others
         val what = (if (nano > 0) arrayOf("--nanoerg", nano.toString()) else arrayOf()) +
             tokens.take(1).flatMap { (t, raw) -> listOf("--token", t.id, "--token-amount", raw.toString()) } +
@@ -243,17 +249,19 @@ class Core(val on: Platform) {
     private fun sent(a: Reply): String = sentAnswer(a, failed(a).removePrefix("send: ")).toString()
     /** Keep a payer's signed transaction and expect the boxes that pay this wallet. */
     /** The core's answer as JSON text: `promised` (the box ids that pay this wallet), `nanoerg`, `tokens`; or `error`. */
-    fun promise(txHex: String): String = ask(listOf(), "wallet", "promise", "--state", state, "--tx", txHex).let { a -> if (a.ok) a.json.toString() else JSONObject().put("error", a.error).toString() }
+    fun promise(txHex: String, dir: String = sel): String = ask(listOf(), "wallet", "promise", "--state", path(dir), "--tx", txHex).let { a -> if (a.ok) a.json.toString() else JSONObject().put("error", a.error).toString() }
     private fun waiting(dir: String): Int = FileAt(path(dir), "outbox").listFiles()?.size ?: 0
     /** Sends whatever was signed while offline. Called on every sync that reaches the network. */
     private fun flush(dir: String) {
         if (waiting(dir) == 0) return
         // the core keeps each payment's file until a proof shows it in a block, so "sent" is read from its answer, not from the folder being empty
         val a = ask(listOf(), "outbox", "--state", path(dir), "--rest", node)
-        if (a.ok && (a.json?.optInt("sent") ?: 0) > 0) prefs.put(payKey(dir), JSONArray(payments(dir).map { if (it.optString("state") == "queued") it.put("state", "sent") else it }).toString())
+        // the answer counts them and does not name them: only when none is left waiting is every queued one known to have gone
+        if (a.ok && (a.json?.optInt("sent") ?: 0) > 0 && (a.json?.optInt("waiting") ?: 0) == 0) prefs.put(payKey(dir), JSONArray(payments(dir).map { if (it.optString("state") == "queued") it.put("state", "sent") else it }).toString())
     }
     /** A signing request: what it does, in the wallet's own words; with `pass` (which opens the seed phrase), sign it and send it. */
-    fun request(code: String, pass: String?): String {
+    fun request(code: String, pass: String?, dir: String = sel): String {
+        val state = path(dir)
         if (!tips()) return "request refused: no agreed chain tip; sync first"
         run("wallet", "status", "--state", state, "--node", node)
         // read: what the request does, as lines for the screen, written here from the fields of the core's answer
@@ -289,7 +297,8 @@ class Core(val on: Platform) {
     }
     /** The best proven offer of ERG for a token (Babel fees) that holds enough to be used: nanoERG per smallest token
      *  unit, 0 if there is none, or UNPROVEN if the offers could not be checked just now. The proof is against the node's tip, so a tip one block old is refreshed once. */
-    fun babelPrice(token: String): Long {
+    fun babelPrice(token: String, dir: String = sel): Long {
+        val state = path(dir)
         fun offers() = ask(listOf(), "wallet", "babel-list", "--state", state, "--node", node, "--token", token)
         var a = offers()
         // the proof is against the node's tip: if it did not check, the tip is refreshed once and the offers asked for again
@@ -304,10 +313,10 @@ class Core(val on: Platform) {
 
     /** The last ten payments made or accepted on this phone on this network, newest first: local history, asked of nobody. */
     fun payments(dir: String = sel): List<JSONObject> = try { JSONArray(prefs.getString(payKey(dir), "[]") ?: "[]").let { a -> (0 until a.length()).map { a.getJSONObject(it) } } } catch (e: Exception) { listOf() }
-    fun remember(direction: String, what: String, other: String, receipt: String, purpose: String, change: String = "", state: String = "sent", tx: String = "") {
+    fun remember(direction: String, what: String, other: String, receipt: String, purpose: String, change: String = "", state: String = "sent", tx: String = "", dir: String = sel) {
         val all = listOf(JSONObject().put("tx", tx).put("dir", direction).put("what", what).put("other", other).put("receipt", receipt).put("purpose", purpose)
-            .put("change", change).put("state", state).put("at", now())) + payments()
-        prefs.put(payKey(), JSONArray(all.take(10)).toString())
+            .put("change", change).put("state", state).put("at", now())) + payments(dir)
+        prefs.put(payKey(dir), JSONArray(all.take(10)).toString())
     }
 
     /** Where a payment stands: signed but not sent, sent but not yet in a block, or done (`paymentStatus`). */
@@ -321,7 +330,8 @@ class Core(val on: Platform) {
         b.keys().asSequence().map { id -> b.getJSONObject(id).let { BoxLine(id, it.getLong("value"), it.optJSONArray("assets")?.length() ?: 0, it.optInt("proven_at"), it.optInt("confirmed_at")) } }.sortedByDescending { it.nano }.toList()
     } catch (e: Exception) { listOf() }
     /** Spends every box of the wallet (up to sixty) into one box back to itself. Answers as `send` does. */
-    fun consolidate(pass: String): String {
+    fun consolidate(pass: String, dir: String = sel): String {
+        val state = path(dir)
         if (!tips()) return JSONObject().put("state", "refused").put("error", "consolidating needs the network; there is none right now").toString()
         run("wallet", "status", "--state", state, "--node", node)
         return sent(sealedAsk(pass, "wallet", "consolidate", "--state", state, "--node", node, "--broadcast"))

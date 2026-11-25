@@ -195,6 +195,15 @@ pub(crate) fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 /// already moved and failed. The directory is then synced, so that the move itself is on the disk.
 pub(crate) fn write_whole(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A file that is a link to another is written where it leads, as the reading of it follows the link: moved in
+    // over the link itself, the new file took the link's place and the old one stayed where it was, so that a seed
+    // phrase "sealed" through a link was still in plain text at the other end.
+    let led = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_symlink())
+        .and_then(|_| std::fs::canonicalize(path).ok())
+        .map(|p| p.to_string_lossy().to_string());
+    let path = led.as_deref().unwrap_or(path);
     let tmp = format!(
         "{path}.{}-{}.tmp",
         std::process::id(),
@@ -322,6 +331,38 @@ mod tests {
         // above 2^53 a float no longer holds every whole number: this one came out as 9007199.254740992
         assert_eq!(erg(9_007_199_254_740_993), "9007199.254740993");
         assert_eq!(erg(u64::MAX), "18446744073.709551615");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_a_link_is_written_where_it_leads_and_stays_a_link() {
+        let dir = std::env::temp_dir().join(format!("tachys-util-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let (real, link) = (dir.join("elsewhere/wallet.json"), dir.join("wallet.json"));
+        std::fs::write(&real, "a phrase in plain text").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_whole(&link.to_string_lossy(), b"sealed").unwrap();
+        assert_eq!(
+            std::fs::read(&real).unwrap(),
+            b"sealed",
+            "the old text was left at the other end"
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_dir(dir.join("elsewhere")).unwrap().count(),
+            1,
+            "nothing left beside it"
+        );
+        // a link that leads nowhere is replaced by the file, as before
+        let (gone, link) = (dir.join("elsewhere/gone"), dir.join("new.json"));
+        std::os::unix::fs::symlink(&gone, &link).unwrap();
+        write_whole(&link.to_string_lossy(), b"x").unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -30,12 +30,16 @@ fuzz_target!(|data: &[u8]| {
         }
         2 => {
             let ours = wire::deserialize_sync_info(body).ok().map(|s| match s {
-                wire::SyncInfo::V1 { header_ids } => (1, header_ids.concat(), header_ids.len()),
-                wire::SyncInfo::V2 { headers } => (2, headers.concat(), headers.len()),
+                wire::SyncInfo::V1 { header_ids } => {
+                    (1, header_ids.iter().map(|id| id.to_vec()).collect::<Vec<_>>())
+                }
+                wire::SyncInfo::V2 { headers } => (2, headers),
             });
             let theirs = vm::deserialize_sync_info(body).ok().map(|s| match s {
-                vm::SyncInfo::V1 { header_ids } => (1, header_ids.concat(), header_ids.len()),
-                vm::SyncInfo::V2 { headers } => (2, headers.concat(), headers.len()),
+                vm::SyncInfo::V1 { header_ids } => {
+                    (1, header_ids.iter().map(|id| id.to_vec()).collect::<Vec<_>>())
+                }
+                vm::SyncInfo::V2 { headers } => (2, headers),
             });
             assert_eq!(ours, theirs);
         }
@@ -60,6 +64,11 @@ fuzz_target!(|data: &[u8]| {
                     *used
                 ))
             );
+            // and the whole of it: each one's handshake written out again by its own writer is the same bytes (the
+            // version, the declared address and every feature are in them)
+            if let (Ok((a, _)), Ok((b, _))) = (&ours, &theirs) {
+                assert_eq!(wire::serialize_handshake(a), vh::serialize_handshake(b));
+            }
         }
         4 => assert_eq!(
             wire::deserialize_nipopow_proof(body).ok(),
@@ -76,9 +85,26 @@ fuzz_target!(|data: &[u8]| {
             );
         }
         _ => {
-            // a frame, on the network its first four bytes name
-            if let Some(magic) = body.get(..4) {
-                let _ = wire::deserialize_frame(&[magic[0], magic[1], magic[2], magic[3]], body);
+            // a frame, on the network its first four bytes name and on mainnet (so that both the right network and a
+            // wrong one are read). The two agree on everything but a length over the largest message: the wallet's
+            // reader refuses that itself, where the vendored one leaves it to its connection.
+            for magic in [body.get(..4).map(|m| [m[0], m[1], m[2], m[3]]), Some([1, 0, 2, 4])]
+                .into_iter()
+                .flatten()
+            {
+                let ours = wire::deserialize_frame(&magic, body);
+                let theirs = ergo_p2p::framing::deserialize_frame(&magic, body);
+                let said = body
+                    .get(5..9)
+                    .map(|l| i32::from_be_bytes([l[0], l[1], l[2], l[3]]));
+                if body.get(..4) == Some(&magic[..]) && said.is_some_and(|l| l > 8_194_304) {
+                    assert!(ours.is_err());
+                    continue;
+                }
+                assert_eq!(
+                    ours.ok().map(|f| f.map(|(f, used)| (f.code, f.payload, used))),
+                    theirs.ok().map(|f| f.map(|(f, used)| (f.code, f.payload, used)))
+                );
             }
         }
     }

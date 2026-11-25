@@ -82,6 +82,10 @@ class ViewTest {
         assertTrue(paymentStatus(sent("t"), file(done = listOf(Triple("t", "spent elsewhere", 105)))).startsWith("Failed"))
         assertTrue(paymentStatus(sent("t"), file(done = listOf(Triple("t", "coins spent", 105)))).contains("Check with the payee"))
         assertTrue(paymentStatus(sent("t"), file(done = listOf(Triple("t", "not included", 105)))).startsWith("Not included"))
+        // an outcome this build has no words for is not said to be "not included", with its coins back
+        paymentStatus(sent("t"), file(done = listOf(Triple("t", "in a pool", 105)))).let { assertTrue(it, it.contains("\"in a pool\"") && !it.contains("coins are back")) }
+        // settled with no height it was seen at: confirmed, and not by the 107 blocks there are above height 0
+        assertEquals("Confirmed", paymentStatus(sent("t"), file(done = listOf(Triple("t", "confirmed", 0)))))
         // the core no longer has word of it: its change still expected is waiting, and otherwise it is not called confirmed
         assertEquals("Waiting to confirm", paymentStatus(sent("gone", change = id('e')), file()))
         assertEquals("Sent · no longer tracked", paymentStatus(sent("gone", change = id('1')), file()))

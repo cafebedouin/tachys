@@ -150,6 +150,11 @@ pub(crate) const COMMANDS: &[&str] = &[
     "recipes", "setup", "address", "balance", "pay", "accept", "wait", "history",
 ];
 
+/// Whether this is an id as the chain writes one: 64 hex digits.
+fn is_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Commands for programs and agents. Each prints exactly one JSON object and exits 0 (done), 1 (refused or
 /// failed) or 2 (misuse). Nothing here ever prints a key. `tachys recipes` lists them with what each is for.
 /// `pay` needs `<state>/policy.json` (see `policy.rs`); with no policy file, paying is off. The limits are applied
@@ -505,7 +510,7 @@ fn online(a: &Agent, cmd: &str, args: &[String]) -> Result<serde_json::Value, No
         }
         "accept" => {
             let receipt: String = opt(args, "--receipt", String::new())?;
-            if receipt.len() != 64 {
+            if !is_id(&receipt) {
                 return Err(misuse("--receipt wants a 64-hex box id"));
             }
             let tip = a.tip()?;
@@ -525,7 +530,11 @@ fn online(a: &Agent, cmd: &str, args: &[String]) -> Result<serde_json::Value, No
             let tx: String = opt(args, "--tx", String::new())?;
             let want: u64 = opt(args, "--confirmations", 1)?;
             let timeout: u64 = opt(args, "--timeout", 900)?;
-            if (receipt.len() == 64) == (tx.len() == 64) {
+            // one of the two, and that one an id: `--receipt` with 63 letters beside a `--tx` used to pass here and then
+            // wait on the receipt, the transaction never looked at
+            if receipt.is_empty() == tx.is_empty()
+                || !is_id(if tx.is_empty() { &receipt } else { &tx })
+            {
                 return Err(misuse("usage: tachys wait --state DIR (--receipt BOXID [--confirmations N] | --tx TXID) [--timeout SECONDS]"));
             }
             if !tx.is_empty() && a.payment(&tx)?.is_none() {
@@ -667,7 +676,17 @@ fn online(a: &Agent, cmd: &str, args: &[String]) -> Result<serde_json::Value, No
             if !token.is_empty() {
                 ask.tokens.insert(token.clone(), token_amount);
             }
-            policy::reserve(state, &ask, true).map_err(|e| no("policy", e))?;
+            // (`Ok(false)`: the policy file went between the look above and this one; `wallet send` would then sign
+            // held to nothing)
+            if !policy::reserve(state, &ask, true).map_err(|e| no("policy", e))? {
+                return Err(no(
+                    "no_policy",
+                    format!(
+                        "paying is off: there is no policy file at {}",
+                        policy::path(state)
+                    ),
+                ));
+            }
             a.tip()?;
             a.status()?;
             let what = what_to_send(nano, &token, token_amount);

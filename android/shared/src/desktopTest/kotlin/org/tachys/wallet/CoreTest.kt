@@ -51,6 +51,34 @@ class CoreTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun aWalletIsMadeAfterAChainHasBeenAgreedOnAndIsGivenIt() {
+        val (core, dir) = core("seeded")
+        try {
+            // what a first sync leaves: the agreed chain, kept once and copied to every wallet
+            File(dir, "chain-mainnet").mkdirs(); File(dir, "chain-mainnet/tip.json").writeText("{}")
+            assertEquals(Core.OK, core.create("after a sync", pass, own = true))
+            assertEquals("{}", File(dir, core.sel + "/tip.json").readText())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun workAskedForOneWalletStaysWithItWhenAnotherIsChosenMeanwhile() {
+        val (core, dir) = core("kept-to")
+        try {
+            assertEquals(Core.OK, core.create("first", pass, own = true)); val first = core.sel
+            Thread.sleep(5) // (a wallet's folder is named by the time it was made)
+            assertEquals(Core.OK, core.create("second", pass, own = true)); val second = core.sel
+            assertTrue(first != second && core.sel == second)
+            // asked for the first while the second is the one on the screens
+            core.rename("renamed", first)
+            assertTrue(core.addAddress(pass, first).startsWith("address 1: "))
+            core.remember("out", "1 ERG", "9payee", "", "", tx = "t", dir = first)
+            val byDir = core.views().associateBy { it.dir }
+            assertEquals("renamed", byDir.getValue(first).name); assertEquals(2, byDir.getValue(first).addresses.size)
+            assertEquals("second", byDir.getValue(second).name); assertEquals(1, byDir.getValue(second).addresses.size)
+            assertEquals(1, core.payments(first).size); assertEquals(0, core.payments(second).size)
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun aWalletAlreadyHereIsNotAddedAgainAndTheSentenceNamesThisMachine() {
         val (core, dir) = core("twice")
         try {

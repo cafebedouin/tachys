@@ -484,6 +484,34 @@ fn a_command_that_only_reads_the_wallet_does_not_wait_for_one_that_writes() {
     waited.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(held);
     assert_eq!(writer.join().unwrap(), (0, true));
+    // `outbox` writes the held payments a sync also writes, and used to take no turn but to void a promise
+    std::fs::create_dir_all(format!("{st}/outbox")).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .append(true)
+        .open(format!("{st}/wallet.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let st2 = st.to_string();
+    let carrier = std::thread::spawn(move || {
+        call(
+            &[
+                "outbox",
+                "--state",
+                &st2,
+                "--rest",
+                "http://127.0.0.1:9",
+                "--network",
+                "testnet",
+                "--json",
+            ],
+            &[],
+        )
+        .0
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(!carrier.is_finished(), "the outbox waits its turn too");
+    drop(held);
+    assert_eq!(carrier.join().unwrap(), 0);
 }
 
 /// `wallet new` found no wallet and wrote one, with nothing held between: two at once on one directory could each find

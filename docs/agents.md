@@ -110,6 +110,8 @@ the wallet, read off the transaction itself: what its boxes put in, less what co
   of these addresses. A fee paid in a token (`--babel`) puts the offer box it takes ERG from back under the
   offer's own script; that box is part of the fee, like the network fee, not a payee (its tokens still count
   under `token_limits`).
+- A rule named twice, a rule given as `null`, or a name that is not one of the five: the whole policy is refused
+  and nothing is signed while it stands.
 - These five names and no other. A file that names anything else (a rule misspelt, a note) is refused whole, and
   nothing is signed while it is there: `allowed_payee` read as no list of payees would let anyone be paid.
 - `allow_tokens` and `token_limits`: a token leaves the wallet (paid, burned, or paid as a fee) only

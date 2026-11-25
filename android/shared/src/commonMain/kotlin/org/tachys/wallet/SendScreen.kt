@@ -83,7 +83,7 @@ fun Send(core: Core, w: WalletView, busy: Boolean, asked: PayRequest, send: (Str
     val feeId = feeToken?.id
     LaunchedEffect(feeId) {
         offer = -1L
-        if (feeId != null) offer = withContext(background) { core.babelPrice(feeId) }
+        if (feeId != null) offer = withContext(background) { core.babelPrice(feeId, w.dir) }
     }
     // the fee switched to a token, or its price just learnt, with more of that token typed than the fee leaves: the amount
     // comes down to what can be sent, whichever was done first
@@ -170,7 +170,7 @@ fun Send(core: Core, w: WalletView, busy: Boolean, asked: PayRequest, send: (Str
                             else -> "Sent $what. $feeText Give the payee this receipt (you can find it again under Details):"
                         }
                         receipt = rid; receiptQr = core.qr(rc.code())
-                        core.remember("out", what, to, rc.code(), rc.purpose, change, if (state == "queued") "queued" else "sent", j?.optString("tx") ?: "")
+                        core.remember("out", what, to, rc.code(), rc.purpose, change, if (state == "queued") "queued" else "sent", j?.optString("tx") ?: "", w.dir)
                     } else { result = j?.optString("error")?.takeIf { it.isNotEmpty() } ?: r.lines().lastOrNull { it.isNotBlank() } ?: "not sent"; receipt = ""; receiptQr = listOf() }
                 }
             }

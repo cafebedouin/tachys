@@ -184,6 +184,15 @@ Ideas for this, none started (2026-11-24):
 - One command at a time writes a wallet (finding 70). The chain a state directory keeps (`tips`) is several files,
   each written whole but not as a set: two `tips` at once on one directory are not kept from mixing them. The app
   runs one at a time; the command line does not stop two.
+- Left from an outside model's review (finding 73): `outbox --peer` removes a held payment once a node has asked
+  for it over the peer protocol, where `outbox --rest` keeps it until a proof shows it in a block; only the rig
+  uses the first. `pay` tells an agent not to pay again after `outcome_unknown` and does not itself refuse a second
+  payment (the first is counted against the day's limit). A held payment whose file can no longer be read is set
+  aside with the boxes it promised still expected. The app knows a wallet with a password of its own by a mark
+  beside the wallet file; with the mark gone on a phone it asks for the screen lock. A request signed in the app is
+  remembered under the wallet chosen when it ends, not the one that signed.
 - Every call starts a runtime with a thread for each core and ends it, as each run of the program did. An outside
   reviewer took that for waste on an old phone (finding 70); not measured, so not changed.
-- The CI job that builds the phone libraries (`phone-core`, finding 70) was written and has not run.
+- The CI job that builds the phone libraries (`phone-core`, finding 70) has run and passed on GitHub (2026-11-25):
+  both libraries built there, within a few hundred bytes of those built here. The release workflow, whose actions
+  were pinned in the same change, has not run since; it runs only on a version tag.
