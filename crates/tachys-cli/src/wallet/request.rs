@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// Blocks a box may stay unspent, counted from the creation height written in it, before a miner may take storage
+/// rent from it (about four years). One with less ERG than the rent is taken whole, its tokens with it.
+const RENT_PERIOD: u32 = 1_051_200;
+/// How near to that a box coming back to this wallet may already be when it is signed for: about a year.
+const RENT_MARGIN: u32 = 262_800;
+
 /// wallet request: say what a signing request does, and sign it if told to. A refusal is handed back, not printed:
 /// nothing here stops the process.
 pub(super) fn cmd_request(c: &Ctx, o: Open) -> Ended {
@@ -173,6 +179,30 @@ pub(super) fn cmd_request(c: &Ctx, o: Open) -> Ended {
     }
     give.1.retain(|_, v| *v > 0);
     get.1.retain(|_, v| *v > 0);
+    // Storage rent runs from the creation height written in a box, and whoever built the request wrote it: a box
+    // coming back to this wallet written as made years ago is open to miners soon after it lands, or at once. It is
+    // measured from the agreed tip; with none known it cannot be measured, and the request is not signed.
+    let now = chain.first().map(|h| h.height);
+    let rent_soon: Vec<(usize, u32, u32)> = now.map_or(vec![], |now| {
+        tx.output_candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| my_trees.contains(&o.ergo_tree))
+            .filter_map(|(i, o)| {
+                let age = now.saturating_sub(o.creation_height);
+                (age > RENT_PERIOD - RENT_MARGIN)
+                    .then(|| (i, o.creation_height, RENT_PERIOD.saturating_sub(age)))
+            })
+            .collect()
+    });
+    crate::out::set("rent_checked", now.is_some());
+    crate::out::set(
+        "rent_soon",
+        rent_soon
+            .iter()
+            .map(|(i, h, left)| serde_json::json!({ "output": i, "created_at": h, "rent_in_blocks": left }))
+            .collect::<Vec<_>>(),
+    );
     let show = |s: &Sums| -> String {
         format!(
             "{} nanoERG{}",
@@ -222,9 +252,33 @@ pub(super) fn cmd_request(c: &Ctx, o: Open) -> Ended {
         .map(|(id, d)| format!(", {d:+} of token {id}"))
         .collect();
     say!("net for you: {net_erg:+} nanoERG{tokens_net}");
+    let rent_line = rent_soon
+        .iter()
+        .map(|(i, h, left)| format!("output {i} (made at {h}, open to rent in {left} blocks)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match now {
+        None => say!("storage rent: not checked, no agreed chain tip"),
+        Some(_) if rent_soon.is_empty() => {}
+        Some(_) => {
+            say!("storage rent: what comes back to you is written as made long ago: {rent_line}")
+        }
+    }
     if !args.iter().any(|a| a == "--sign") {
         say!("not signed (add --sign to sign and send)");
         return Ok(());
+    }
+    if now.is_none() {
+        return Err(
+            "no agreed chain tip, so what comes back to you cannot be checked against storage rent; sync first"
+                .into(),
+        );
+    }
+    if !rent_soon.is_empty() {
+        return Err(format!(
+            "what comes back to you would be open to storage rent within a year: {rent_line}"
+        )
+        .into());
     }
     if node.is_empty() {
         return Err("--sign needs --node to send the result".into());

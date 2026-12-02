@@ -607,3 +607,109 @@ fn a_policy_with_a_rule_misspelt_signs_nothing() {
     );
     let _ = std::fs::remove_dir_all(&st);
 }
+
+/// A signing request, as a page would hand it over: the box `state` tracks spent whole, back to the wallet's own
+/// address in one output written as made at `made`.
+fn request_back_at(made: u32) -> String {
+    use base64::Engine;
+    use ergo_lib::chain::transaction::reduced::reduce_tx;
+    use ergo_lib::chain::transaction::UnsignedInput;
+    let header = crate::network::checkpoint_header();
+    let me = address(0);
+    let tracked = ErgoBox::from_box_candidate(
+        &ErgoBoxCandidateBuilder::new(
+            BoxValue::try_from(10 * ERG).unwrap(),
+            me.script().unwrap(),
+            header.height - 100,
+        )
+        .build()
+        .unwrap(),
+        TxId::zero(),
+        0,
+    )
+    .unwrap();
+    let back = ErgoBoxCandidateBuilder::new(
+        BoxValue::try_from(10 * ERG).unwrap(),
+        me.script().unwrap(),
+        made,
+    )
+    .build()
+    .unwrap();
+    let unsigned = UnsignedTransaction::new_from_vec(
+        vec![UnsignedInput::new(
+            tracked.box_id(),
+            ContextExtension::empty(),
+        )],
+        vec![],
+        vec![back],
+    )
+    .unwrap();
+    let headers: [Header; 10] = vec![header.clone(); 10].try_into().unwrap();
+    let ctx = ErgoStateContext::new(PreHeader::from(header), headers, Parameters::default());
+    let reduced = reduce_tx(
+        TransactionContext::new(unsigned, vec![tracked], vec![]).unwrap(),
+        &ctx,
+    )
+    .unwrap();
+    format!(
+        "ergopay:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(reduced.sigma_serialize_bytes().unwrap())
+    )
+}
+
+/// Storage rent runs from the creation height written in a box, which the request's author chooses. A request
+/// that handed the wallet's coins back in a box written as made years ago was signed without a word, and miners
+/// could take rent from that box (the whole box, if it held less ERG than the rent) soon after, or at once.
+#[test]
+fn a_request_that_gives_coins_back_in_a_box_written_as_made_years_ago_is_shown_but_not_signed() {
+    let st = state("rent-old");
+    let now = crate::network::checkpoint_header().height;
+    for made in [now - 900_000, 0] {
+        let code = request_back_at(made);
+        assert_eq!(
+            run(&st, &["request", "--code", &code]),
+            Ok(()),
+            "it is read and shown"
+        );
+        let refused = run(&st, &["request", "--code", &code, "--sign"]).unwrap_err();
+        assert!(
+            refused.contains("storage rent") && refused.contains(&format!("made at {made}")),
+            "{refused}"
+        );
+    }
+    assert!(signed(&st).is_none(), "nothing was signed");
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+#[test]
+fn a_request_that_gives_coins_back_in_a_box_made_now_passes_the_storage_rent_check() {
+    let st = state("rent-new");
+    let now = crate::network::checkpoint_header().height;
+    for made in [now, now - 700_000] {
+        let refused = run(
+            &st,
+            &["request", "--code", &request_back_at(made), "--sign"],
+        )
+        .unwrap_err();
+        // it goes on as far as sending, which needs a node this test has none of
+        assert!(refused.contains("--sign needs --node"), "{refused}");
+    }
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+#[test]
+fn a_request_is_not_signed_when_there_is_no_agreed_tip_to_measure_storage_rent_from() {
+    let st = state("rent-no-tip");
+    let now = crate::network::checkpoint_header().height;
+    std::fs::remove_file(format!("{st}/agreed-chain.bin")).unwrap();
+    let code = request_back_at(now);
+    assert_eq!(
+        run(&st, &["request", "--code", &code]),
+        Ok(()),
+        "it is still read and shown"
+    );
+    let refused = run(&st, &["request", "--code", &code, "--sign"]).unwrap_err();
+    assert!(refused.contains("no agreed chain tip"), "{refused}");
+    let _ = std::fs::remove_dir_all(&st);
+}

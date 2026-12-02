@@ -281,7 +281,9 @@ class Core(val on: Platform) {
         return listOf("request: ${n?.optInt("all") ?: 0} inputs (${n?.optInt("yours") ?: 0} yours, ${n?.optInt("others") ?: 0} proven others)",
             "you give: " + side("give"), "you get back: " + side("get"), "others put in: " + side("others_put_in"), "others receive: " + side("others_receive"),
             "network fee: " + erg(j.optLong("fee_nanoerg")),
-            "net for you: " + erg(j.optLong("net_nanoerg"), true) + net.joinToString("") { (id, d) -> ", " + tokenText(if (d > 0) "+" else "-", kotlin.math.abs(d).toString(), id) })
+            "net for you: " + erg(j.optLong("net_nanoerg"), true) + net.joinToString("") { (id, d) -> ", " + tokenText(if (d > 0) "+" else "-", kotlin.math.abs(d).toString(), id) }) +
+            // the core will not sign it; said here, before the button is pressed
+            (if ((j.optJSONArray("rent_soon")?.length() ?: 0) > 0) listOf("not signable: what comes back to you is written as made years ago, so miners could take it as storage rent within a year") else listOf())
     }
     /** "N of token ID" as an amount and a name, where the name is known. */
     fun tokenText(sign: String, raw: String, id: String): String {

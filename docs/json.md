@@ -82,7 +82,9 @@ With `--request-out`: `request`. **`--dry-run`** builds the same transaction, as
 signing: the same fields with `signed: false`, and nothing written or counted.
 
 **`wallet request`** — `give`, `get`, `others_put_in`, `others_receive` (each `nanoerg` and `tokens`), `fee_nanoerg`,
-`net_nanoerg`, `paid_to`, `inputs`, `signed`; when signed and sent, `tx` and `sent_via`.
+`net_nanoerg`, `paid_to`, `inputs`, `signed`; when signed and sent, `tx` and `sent_via`. `rent_checked` (false: no
+agreed tip, and `--sign` refuses) and `rent_soon`, the outputs back to the wallet that would be open to storage rent
+within about a year (`output`, `created_at`, `rent_in_blocks`); `--sign` refuses while it is not empty.
 
 **`wallet babel-list`** — `offers`: `box`, `available_nanoerg`, `nanoerg_per_unit`. `proven`: the list was checked against the
 agreed tip. When it could not be (the node did not answer, or was a block ahead of the peers), `proven` is false, the

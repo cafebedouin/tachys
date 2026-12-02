@@ -1669,3 +1669,58 @@ branch").
 No test for: the headers kept by `fetch_run_forward`, the parcel's order, `pay` with the policy gone, the app's
 `busy` given back, the offline payments' marks, a token's decimals held. The model's answers are kept outside
 the repository.
+
+## 74. Storage rent in a signing request, and the app lock after a screen-lock question is turned down
+
+The wallet was searched for six kinds of fault that wallets are known to have: a link or code that reaches a
+shell or the system's opener, an app lock that can be got round (a seed phrase shown where the lock or the
+screen guard does not reach), a box handed back that miners may soon take as storage rent, requests fetched
+from an address a page chose (or over plain HTTP after HTTPS), a page's text drawn as HTML, and a token's
+amount shown with other decimal places on the signing screen than elsewhere. Two were found here; four are not.
+
+**What was wrong.**
+- *Storage rent.* A miner may take rent from a box once it is 1 051 200 blocks older than the creation height
+  written in it, and takes it whole, tokens too, if it holds less ERG than the rent. In a signing request that
+  height is the author's to write. `wallet request` never read it: a request that handed the wallet's coins back
+  in a box written as made at height 0 was shown as an even exchange and signed (seen: the new tests below fail
+  with the old `request.rs`, the signing going on as far as the node).
+- *App lock.* `onStop` does not lock while the app's own screen-lock question is up (it cannot tell that question
+  from leaving). Leaving the app at that moment left it unlocked: whoever opened it next from the recent apps and
+  turned the question down saw the wallets. (Paying and the seed phrase still asked for the lock each time.) By
+  reading the code; not seen on a phone.
+
+**What changed.**
+- `wallet request` measures each output to the wallet against the agreed tip. One that would be open to rent
+  within about a year (262 800 blocks) is listed in `rent_soon` (`output`, `created_at`, `rent_in_blocks`) and
+  said in a line, and `--sign` refuses. With no agreed tip it is not measured (`rent_checked: false`) and
+  `--sign` refuses too. The app's Sign screen says the request is not signable before the button is pressed.
+- A screen-lock question that is not answered locks the app again when the app lock is on.
+
+**What is not here, and why** (by reading and by search of the tree):
+- Links: nothing runs a program or opens a link (no `Runtime.exec`, `ProcessBuilder`, `Desktop.browse` or URI
+  handler). The one intent filter takes `ergopay:` and only shows the request. A scanned `ergo:` code fills the
+  Send screen, its address cut to letters and digits and its amount taken only as digits. The core is called
+  in-process with each value as one argument.
+- Seed phrases: shown only on the screen, under `FLAG_SECURE`, after the screen lock is asked for each time
+  (`open(…, always = true)`), and dropped when the app locks. The one dialog asks for a wallet's own password.
+  On a computer nothing guards the screen, and a wallet there always has a password of its own.
+- Fetching: a request that names a server (`ergopay://`) is refused, and no ErgoAuth exists. Every HTTP agent
+  is built with `redirects(0)`; an address a peer advertises is taken only as `http(s)://host[:port]` and only
+  if it resolves to public addresses; a node at both `http://` and `https://` is kept at the second.
+- HTML: nothing draws HTML or Markdown (no web view anywhere); a token's reported name is cut to 24 characters
+  without control characters and drawn as plain text.
+- Decimals: the wallet view, Send and the Sign screen all take a token's from one place, the list shipped with
+  the app first, then the node's report, marked `*` and said to be unproven; an unknown token is shown in whole
+  units by its id.
+
+**Known and left:** a receipt (`wait --receipt`) whose box is already open to rent is accepted all the same,
+and nothing warns of the wallet's own boxes nearing the four years (consolidating renews them). A peer's
+address is resolved to check it is public and resolved again when it is asked, so a name that answers
+differently the second time is not caught; what a node answers is proven against the chain all the same.
+
+**Tests.** `a_request_that_gives_coins_back_in_a_box_written_as_made_years_ago_is_shown_but_not_signed` and
+`a_request_is_not_signed_when_there_is_no_agreed_tip_to_measure_storage_rent_from`, each seen to fail with the
+old `request.rs`; `a_request_that_gives_coins_back_in_a_box_made_now_passes_the_storage_rent_check`.
+**Run:** `cargo tests` and clippy clean; `:shared:compileCommonMainKotlinMetadata`, `:shared:desktopTest` and
+`:app:compileDebugKotlin` pass.
+**Not run:** this build on a phone; the app lock change is untested beyond compiling.

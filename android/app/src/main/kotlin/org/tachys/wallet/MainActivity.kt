@@ -121,7 +121,15 @@ class MainActivity : ComponentActivity() {
     private val locked = mutableStateOf(false)
     private var asking = false
     private var after: ((Boolean) -> Unit)? = null
-    private val confirm = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> asking = false; after?.invoke(r.resultCode == RESULT_OK); after = null }
+    private val confirm = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        asking = false
+        val ok = r.resultCode == RESULT_OK
+        // Leaving the app while the screen lock is being asked for does not lock it (onStop cannot tell that from the
+        // question itself), so whoever turns the question down may be someone else who opened the app from the
+        // recent apps. With the app lock on, a question not answered locks the app again.
+        if (!ok && core.appLock && secure()) locked.value = true
+        after?.invoke(ok); after = null
+    }
     private fun secure() = (getSystemService(KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure
     /** Asks for the phone's own screen lock (PIN, pattern, password, or fingerprint where the phone offers it). */
     @Suppress("DEPRECATION")
