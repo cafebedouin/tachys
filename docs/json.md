@@ -48,11 +48,13 @@ showed such a payment, held or not. `void` lists `{boxes, coin_gone, reason}` fo
 found dead by this call.) `address`, `addresses`, `nanoerg`, `boxes` (how many), `tokens`
 (`id`, `amount`), `confirmed_nanoerg` (the part of `nanoerg` in boxes confirmed under an agreed tip: what can be
 spent), `proven_at` (the height of the proof), `agreed_height`, `settled` (the proof is at or below the
-agreed tip), `expecting`, `cost`. `checked` lists each box asked about: `id`, `height`, and `state`:
+agreed tip), `expecting`, `cost`, `rent_soon` (boxes a miner may take storage rent from within about a year,
+nearest first: `id`, `created_at`, `rent_in_blocks`; each box in the wallet file is marked with `rent_at`, the height
+it is open to rent from). `checked` lists each box asked about: `id`, `height`, and `state`:
 
 | `state` | |
 |---|---|
-| `proven` | unspent, pays this wallet, and confirmed: proven at or below a tip the peers agreed on, now or on an earlier sync; with `nanoerg`, `confirmations` (a lower bound), `added` |
+| `proven` | unspent, pays this wallet, and confirmed: proven at or below a tip the peers agreed on, now or on an earlier sync; with `nanoerg`, `confirmations` (a lower bound), `added`, `created_at` (the creation height the payer wrote), `rent_in_blocks` (until a miner may take storage rent from it, from the agreed tip; 0: already) |
 | `seen` | unspent and pays this wallet, but proven only in a block above the agreed tip: one source, not confirmed, not spent |
 | `absent` | no such unspent box |
 | `spent` | a box this wallet tracked is gone (removed), or a receipt asked about that a payment of this wallet has since spent |
@@ -74,7 +76,9 @@ wallet's coins (another wallet of the phrase), so the next `status` asks the nod
 
 **`wallet send | consolidate | burn | babel-offer`** — `signed`, `leaves_wallet_nanoerg` (what the wallet's boxes
 put in less what comes back, fee included: the number the spending policy is held to), `fee_nanoerg`, `tokens_out`,
-`payees`. Once signed: `tx`, `receipt` (the payee's box ids), `change`. If a node took it: `broadcast`
+`payees`, `renewed` (boxes near storage rent that a payment or burn also spent, their coins given straight back
+as one box of change; consolidating renews a single box only when it is near). Once signed: `tx`, `receipt` (the
+payee's box ids), `change`. If a node took it: `broadcast`
 (`node`, `accepted: true`); there is no `broadcast` field otherwise. `outcome_unknown: true` (with exit 1): a node
 was sent the payment and did not answer. It may have gone out; it is kept as waiting with its coins set aside, and
 the next `status` settles it. It must not be paid again on a guess. `fee_token`, `fee_token_units`: a fee paid in a token (the offer box it recreates is not among the `payees`). With `--parcel-out`: `parcel`, `tx_bytes`.

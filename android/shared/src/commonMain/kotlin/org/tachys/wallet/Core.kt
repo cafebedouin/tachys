@@ -9,8 +9,16 @@ class TokenLine(val id: String, val name: String, val decimals: Int, val raw: Lo
     val amount: String get() = shown(raw, decimals)
 }
 
-/** One box a wallet tracks: its id, nanoERG, how many kinds of token, and the blocks it was last proven and first confirmed at. */
-class BoxLine(val id: String, val nano: Long, val tokens: Int, val provenAt: Int, val confirmedAt: Int)
+/** One box a wallet tracks: its id, nanoERG, how many kinds of token, the blocks it was last proven and first confirmed
+ *  at, and the block from which a miner may take storage rent from it (0: not known until the next sync). */
+class BoxLine(val id: String, val nano: Long, val tokens: Int, val provenAt: Int, val confirmedAt: Int, val rentAt: Long = 0L)
+
+/** Blocks before a box is open to storage rent that the app starts saying so: about a year (the core's `RENT_MARGIN`,
+ *  `wallet/mod.rs`, by which a payment renews such a box). */
+const val RENT_MARGIN = 262_800L
+
+/** Is a box open to storage rent from `rentAt` near it, at height `tip`? */
+fun rentNear(rentAt: Long, tip: Int): Boolean = rentAt > 0 && rentAt - tip < RENT_MARGIN
 
 /** The layout of `wallet.json` this app reads (the core's `walletfile.rs`). */
 const val WALLET_FILE_VERSION = 1
@@ -24,7 +32,9 @@ class WalletView(val name: String, val address: String, val erg: String, val box
                  /** nanoERG in boxes proven only in a block one node has shown: tracked, shown apart, not in the balance and not spent. */
                  val seen: Long = 0L,
                  /** Boxes promised to this wallet whose payment can never confirm (a coin it spends is gone, or it was refused for good). */
-                 val void: List<String> = listOf())
+                 val void: List<String> = listOf(),
+                 /** Boxes a miner may take storage rent from within about a year: the next payment renews them. */
+                 val rentSoon: Int = 0)
 
 /**
  * The phone's own screen lock, used to guard the seed phrases and the app.
@@ -329,7 +339,7 @@ class Core(val on: Platform) {
     /** The selected wallet's boxes as the last sync left them, largest first. */
     fun boxes(dir: String = sel): List<BoxLine> = try {
         val b = JSONObject(FileAt(path(dir), "wallet.json").readText()).getJSONObject("boxes")
-        b.keys().asSequence().map { id -> b.getJSONObject(id).let { BoxLine(id, it.getLong("value"), it.optJSONArray("assets")?.length() ?: 0, it.optInt("proven_at"), it.optInt("confirmed_at")) } }.sortedByDescending { it.nano }.toList()
+        b.keys().asSequence().map { id -> b.getJSONObject(id).let { BoxLine(id, it.getLong("value"), it.optJSONArray("assets")?.length() ?: 0, it.optInt("proven_at"), it.optInt("confirmed_at"), it.optLong("rent_at")) } }.sortedByDescending { it.nano }.toList()
     } catch (e: Exception) { listOf() }
     /** Spends every box of the wallet (up to sixty) into one box back to itself. Answers as `send` does. */
     fun consolidate(pass: String, dir: String = sel): String {

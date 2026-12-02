@@ -21,7 +21,8 @@ The rules that matter:
 - To be paid: give the payer `address` from `tachys setup`; ask them for the receipt (a box id, not a transaction
   id); then `tachys wait --receipt BOXID`. `accepted` says the box is real, unspent and yours. Check for yourself
   that `receipt.nanoerg` (and `receipt.tokens`) is what you were owed and that `receipt.first_seen` is true: a
-  box you have been shown before is not a new payment.
+  box you have been shown before is not a new payment. A box a miner may take as storage rent within a week is
+  refused (`code: failed`); `receipt.rent_in_blocks` says how near it is. Any payment you make renews such boxes.
 - `setup` answers `sealed: false` when the seed phrase is in plain text in `DIR`; it is sealed only if
   `TACHYS_PASS` was set when the wallet was made.
 - Amounts are nanoERG (1 ERG = 1000000000) unless a field says `erg`. A payment costs a fee of 1100000 nanoERG.

@@ -187,6 +187,8 @@ struct Receipt {
     nanoerg: Option<u64>,
     tokens: Vec<serde_json::Value>,
     pending: Option<bool>,
+    /// blocks until a miner may take storage rent from the box (0: already), for a box the proof showed
+    rent_in_blocks: Option<u64>,
 }
 impl Receipt {
     /// Into an answer: `accepted`, `reason`, `confirmations`, and what the receipt's own box holds.
@@ -194,11 +196,20 @@ impl Receipt {
         v["accepted"] = self.accepted.into();
         v["reason"] = self.why.into();
         v["confirmations"] = self.confirmations.into();
-        v["receipt"] = serde_json::json!({ "box": receipt, "nanoerg": self.nanoerg, "tokens": self.tokens, "first_seen": self.first_seen, "pending": self.pending });
+        v["receipt"] = serde_json::json!({ "box": receipt, "nanoerg": self.nanoerg, "tokens": self.tokens, "first_seen": self.first_seen, "pending": self.pending, "rent_in_blocks": self.rent_in_blocks });
         if !self.accepted {
             v["code"] = self.code.into();
             v["refused"] = self.why.into();
         }
+    }
+}
+
+/// A box that would be accepted is not, if a miner may take storage rent from it now or within about a week: the
+/// payer wrote its creation height, and one written as made four years ago can be swept before the payee moves it.
+fn rent_refusal(accepted: bool, rent_in_blocks: Option<u64>) -> Option<&'static str> {
+    match rent_in_blocks {
+        Some(n) if accepted && n <= crate::wallet::RENT_REFUSE as u64 => Some("the box is written as made so long ago that it is open to storage rent now or within a week: a miner may take it (whole, if it holds less ERG than the rent) before it can be moved. It is in this wallet: do not count it as paid, and move it on at once (any payment renews it)"),
+        _ => None,
     }
 }
 
@@ -308,7 +319,10 @@ impl Agent {
         let nano = w.nanoerg().saturating_sub(seen);
         Ok(
             serde_json::json!({ "address": w.address, "nanoerg": nano, "unconfirmed_nanoerg": seen, "erg": crate::util::erg(nano), "boxes": w.boxes.values().filter(|b| b.confirmed_at.is_some()).count(),
-            "tokens": w.confirmed_tokens().iter().map(|(id, amount)| serde_json::json!({ "id": id, "amount": amount })).collect::<Vec<_>>(), "tip_height": tip_height, "network": net().name }),
+            "tokens": w.confirmed_tokens().iter().map(|(id, amount)| serde_json::json!({ "id": id, "amount": amount })).collect::<Vec<_>>(), "tip_height": tip_height, "network": net().name,
+            // boxes a miner may take storage rent from within a year (the sync writes `rent_at`): the next payment renews them
+            "rent_soon": w.boxes.iter().filter(|(_, b)| b.rent_at > 0 && b.rent_at.saturating_sub(tip_height) < crate::wallet::RENT_MARGIN as u64)
+                .map(|(id, b)| serde_json::json!({ "id": id, "rent_in_blocks": b.rent_at.saturating_sub(tip_height) })).collect::<Vec<_>>() }),
         )
     }
     /// Is this receipt real and ours? Accepted only once the box is proven under the tip the peers agree on. The answer
@@ -376,6 +390,11 @@ impl Agent {
             Some("absent") => (false, "not_yet", "no such unspent box, and no node asked holds a payment that makes it: not sent, not yet seen, already dropped, or not a real receipt"),
             _ => (false, "not_proven", "could not be checked"),
         };
+        let rent_in_blocks = found["rent_in_blocks"].as_u64();
+        let (accepted, code, why) = match rent_refusal(accepted, rent_in_blocks) {
+            Some(why) => (false, "failed", why),
+            None => (accepted, code, why),
+        };
         let w = self.wallet().ok();
         let held = w.as_ref().and_then(|w| w.boxes.get(receipt).cloned());
         // a box not in a block yet, whose payment this wallet holds: what that payment would make it hold
@@ -399,6 +418,7 @@ impl Agent {
             pending,
             nanoerg,
             tokens,
+            rent_in_blocks,
         }
     }
     /// What became of a payment this wallet sent: "waiting", "confirmed", "coins spent", "not included", or `None` if it sent no such payment.
@@ -758,7 +778,7 @@ fn recipes() -> serde_json::Value {
             { "to": "get a wallet, or find the one already there", "run": "tachys setup --state DIR", "gives": "address (give it to whoever pays you), created, can_pay, sealed", "network": false,
               "mind": "sealed:false means the seed phrase is in plain text in DIR; it is sealed only if TACHYS_PASS was set when the wallet was made" },
             { "to": "know where to be paid", "run": "tachys address --state DIR", "gives": "address", "network": false },
-            { "to": "know what you hold", "run": "tachys balance --state DIR", "gives": "nanoerg, erg, tokens, unconfirmed_nanoerg (beside nanoerg, not part of it: what is in a block only one node has shown yet), waiting (payments of yours not yet in a block; their coins are held back)" },
+            { "to": "know what you hold", "run": "tachys balance --state DIR", "gives": "nanoerg, erg, tokens, unconfirmed_nanoerg (beside nanoerg, not part of it: what is in a block only one node has shown yet), waiting (payments of yours not yet in a block; their coins are held back), rent_soon (boxes near storage rent: your next pay renews them)" },
             { "to": "check a payment would be allowed, and what it would cost, without making it", "run": "tachys pay --state DIR --to ADDRESS --erg AMOUNT --dry-run", "gives": "would_leave_wallet_nanoerg, fee_nanoerg" },
             { "to": "pay someone", "run": "tachys pay --state DIR --to ADDRESS --erg AMOUNT --purpose WHY", "gives": "tx, receipt (a box id: hand it to the payee, it is how they check they were paid)",
               "mind": "ok:true means a node took it, not that it is in a block. If the answer has outcome_unknown:true, do NOT pay again: run the next recipe with its tx." },
@@ -766,7 +786,7 @@ fn recipes() -> serde_json::Value {
             { "to": "know a payment you made is in the chain", "run": "tachys wait --state DIR --tx TX --confirmations 3 --timeout 1800", "gives": "result, confirmations. confirmed: done. not included: it was not in a block after ten; its coins count as yours again, and your next payment will spend one of them so that the two cannot both confirm, so paying again is safe. coins spent: unclear, do not pay again without checking with the payee.",
               "mind": "returns as soon as it is so; exit 1 with code timeout if not in time (15 minutes unless --timeout says otherwise)" },
             { "to": "check you were paid, given a receipt (a box id) from the payer", "run": "tachys accept --state DIR --receipt BOXID", "gives": "accepted, confirmations, receipt: { nanoerg, tokens, first_seen }",
-              "mind": "accepted says the box is real, unspent and yours. YOU must check receipt.nanoerg and receipt.tokens are what you were owed, and receipt.first_seen is true: a box you have been shown before is not a new payment. Exit 1 with code not_yet is the normal answer until the payment is in a block." },
+              "mind": "accepted says the box is real, unspent and yours. YOU must check receipt.nanoerg and receipt.tokens are what you were owed, and receipt.first_seen is true: a box you have been shown before is not a new payment. A box near storage rent is refused (code failed). Exit 1 with code not_yet is the normal answer until the payment is in a block." },
             { "to": "wait until you have been paid", "run": "tachys wait --state DIR --receipt BOXID --confirmations 3 --timeout 1800", "gives": "accepted, confirmations, receipt (as above; returns as soon as it is so)" },
             { "to": "see what you sent and what became of it", "run": "tachys history --state DIR", "gives": "sent (tx, result), payments_log", "network": false }
         ],
@@ -780,6 +800,23 @@ mod tests {
     //! `accept` first agrees on a tip with live peers (`Agent::tip`); what it then says of a receipt is `Agent::receipt`,
     //! tested here on its own against a node on this machine.
     use super::*;
+
+    /// The payer writes a box's creation height, and one written as made four years ago could be swept by a miner
+    /// before the payee moved it; it was accepted all the same.
+    #[test]
+    fn a_receipt_whose_box_is_open_to_storage_rent_within_a_week_is_not_accepted() {
+        assert!(rent_refusal(true, Some(0)).is_some());
+        assert!(rent_refusal(true, Some(crate::wallet::RENT_REFUSE as u64)).is_some());
+        assert!(rent_refusal(true, Some(crate::wallet::RENT_REFUSE as u64 + 1)).is_none());
+        assert!(
+            rent_refusal(true, None).is_none(),
+            "nothing to go on: decided by the rest"
+        );
+        assert!(
+            rent_refusal(false, Some(0)).is_none(),
+            "a refusal already says why"
+        );
+    }
 
     #[test]
     fn erg_asked_for_beside_a_token_is_paid_with_it_not_dropped() {

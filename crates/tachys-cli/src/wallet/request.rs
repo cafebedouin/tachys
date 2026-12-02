@@ -2,12 +2,6 @@
 
 use super::*;
 
-/// Blocks a box may stay unspent, counted from the creation height written in it, before a miner may take storage
-/// rent from it (about four years). One with less ERG than the rent is taken whole, its tokens with it.
-const RENT_PERIOD: u32 = 1_051_200;
-/// How near to that a box coming back to this wallet may already be when it is signed for: about a year.
-const RENT_MARGIN: u32 = 262_800;
-
 /// wallet request: say what a signing request does, and sign it if told to. A refusal is handed back, not printed:
 /// nothing here stops the process.
 pub(super) fn cmd_request(c: &Ctx, o: Open) -> Ended {
@@ -189,9 +183,8 @@ pub(super) fn cmd_request(c: &Ctx, o: Open) -> Ended {
             .enumerate()
             .filter(|(_, o)| my_trees.contains(&o.ergo_tree))
             .filter_map(|(i, o)| {
-                let age = now.saturating_sub(o.creation_height);
-                (age > RENT_PERIOD - RENT_MARGIN)
-                    .then(|| (i, o.creation_height, RENT_PERIOD.saturating_sub(age)))
+                let left = rent_in(now, o.creation_height);
+                (left < RENT_MARGIN).then_some((i, o.creation_height, left))
             })
             .collect()
     });

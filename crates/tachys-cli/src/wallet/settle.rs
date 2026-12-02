@@ -824,8 +824,13 @@ pub(super) fn settle_boxes(
                 expect.retain(|e| e != id);
                 crate::out::push(
                     "checked",
-                    serde_json::json!({ "id": id, "state": if confirmed_at.is_some() { "proven" } else { "seen" }, "height": height, "nanoerg": b.value.as_u64(), "confirmations": confirmations, "added": new }),
+                    serde_json::json!({ "id": id, "state": if confirmed_at.is_some() { "proven" } else { "seen" }, "height": height, "nanoerg": b.value.as_u64(), "confirmations": confirmations, "added": new, "created_at": b.creation_height, "rent_in_blocks": rent_in(agreed, b.creation_height) }),
                 );
+                // storage rent runs from the creation height the payer wrote: a box written as made years ago may be
+                // taken by a miner soon after it is received, or at once
+                if rent_in(agreed, b.creation_height) < RENT_MARGIN {
+                    say!("  {id}  written as made at {}: open to storage rent in {} blocks; move it on (any payment from this wallet renews it)", b.creation_height, rent_in(agreed, b.creation_height));
+                }
                 // a box confirmed on an earlier sync stays confirmed when this proof happens to be against a block above
                 // the agreed tip: it was proven under one then and is still unspent now
                 if confirmed_at.is_some() {
@@ -970,6 +975,7 @@ pub(super) fn cmd_sync(c: &Ctx, o: Open) -> Ended {
         crate::out::set("nanoerg", 0);
         crate::out::set("boxes", 0);
         crate::out::set("tokens", serde_json::json!([]));
+        crate::out::set("rent_soon", serde_json::json!([]));
         say!(
             "address {}\nno boxes tracked; balance 0 ERG",
             enc.address_to_str(&addr)
@@ -1065,10 +1071,21 @@ pub(super) fn cmd_sync(c: &Ctx, o: Open) -> Ended {
             say!("addresses: {n} of this phrase hold coins or come before one that does; all {n} are kept");
         }
     }
+    let ageing = rent_soon(&mut w, agreed);
     c.save(&w)?;
     crate::out::set("address", enc.address_to_str(&addr));
     crate::out::set("addresses", &addr_strs);
     crate::out::set("nanoerg", total);
+    crate::out::set(
+        "rent_soon",
+        ageing
+            .iter()
+            .map(|(id, made, left)| serde_json::json!({ "id": id, "created_at": made, "rent_in_blocks": left }))
+            .collect::<Vec<_>>(),
+    );
+    if !ageing.is_empty() {
+        say!("storage rent: {} of this wallet's boxes will be open to it within a year (the nearest in {} blocks); the next payment renews them, or consolidate", ageing.len(), ageing[0].2);
+    }
     crate::out::set("boxes", tracked.len());
     // of that total, what is in boxes confirmed under an agreed tip (the rest is seen in a block one node has shown, and is not spent)
     crate::out::set(

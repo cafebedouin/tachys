@@ -42,7 +42,8 @@ fun walletView(text: String, dir: String, shipped: Map<String, Pair<String, Int>
         w.optBoolean("watch", false), list("expect"), dir,
         list("address_list").takeIf { it.isNotEmpty() } ?: listOf(w.getString("address")),
         ((w.optJSONArray("pending") ?: JSONArray()).let { a -> (0 until a.length()).map { a.getJSONObject(it).optString("tx") to ("waiting" to 0) } } +
-         (w.optJSONArray("done") ?: JSONArray()).let { a -> (0 until a.length()).map { a.getJSONObject(it).let { d -> d.optString("tx") to (d.optString("result") to d.optInt("seen_at")) } } }).toMap(), nano, seen, list("void"))
+         (w.optJSONArray("done") ?: JSONArray()).let { a -> (0 until a.length()).map { a.getJSONObject(it).let { d -> d.optString("tx") to (d.optString("result") to d.optInt("seen_at")) } } }).toMap(), nano, seen, list("void"),
+        boxes.keys().asSequence().count { rentNear(boxes.getJSONObject(it).optLong("rent_at"), proven) })
 }
 
 /**

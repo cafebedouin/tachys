@@ -1724,3 +1724,42 @@ old `request.rs`; `a_request_that_gives_coins_back_in_a_box_made_now_passes_the_
 **Run:** `cargo tests` and clippy clean; `:shared:compileCommonMainKotlinMetadata`, `:shared:desktopTest` and
 `:app:compileDebugKotlin` pass.
 **Not run:** this build on a phone; the app lock change is untested beyond compiling.
+
+## 75. Storage rent on the wallet's own boxes and on receipts; a payment renews what is near it
+
+Left open by finding 74: a receipt whose box was already open to storage rent was accepted, nothing said when the
+wallet's own boxes neared the four years, and consolidating, the one way to renew them, wanted two boxes. A wallet
+with one old box could renew it only by paying itself.
+
+**What changed.**
+- *The rule, in one place* (`wallet/mod.rs`): a box is open to rent `RENT_PERIOD` (1 051 200) blocks after the
+  creation height written in it (`rent_in`); "near" is within `RENT_MARGIN` (262 800, about a year). The signing
+  request of finding 74 uses the same.
+- *The wallet's boxes.* Each sync writes into every box of the wallet file the height it is open to rent from
+  (`rent_at`; an older build keeps the field and reads past it), and `status` lists the boxes near it
+  (`rent_soon`). The agent's `balance` lists them too. On the app, the Details screen says how many, and the Boxes
+  screen says of each near box in about how many days it is open to rent.
+- *A payment renews them.* The maintainer's suggestion: chain users renew their boxes by using them, and the one
+  left exposed is the user who pays once a year. So a plain payment or a burn also spends the wallet's boxes near
+  rent (up to twenty, the oldest first, and no more than sixty kinds of token in all), and gives their value and
+  tokens straight back as one box of change made at the tip. What leaves the wallet, and what a spending policy
+  counts, is the same; the answer lists them as `renewed`. A payment whose fee is paid in a token is left as its
+  offer was worked out. Nothing renews boxes on its own, between payments.
+- *Consolidating* takes the oldest boxes first when there are more than sixty, and renews a single box when it is
+  near rent (the app's button then says "Renew this box").
+- *Receipts.* `wallet receive` gives each proven box its `created_at` and `rent_in_blocks`, and says so of one near
+  rent. The agent's `accept`/`wait` refuse a box open to rent now or within a week (`RENT_REFUSE`, 5040 blocks;
+  `code: failed`): a miner may take it, whole if it holds little ERG, before the payee can move it. Further off,
+  it is accepted, and the payee's next payment renews it. `receipt.rent_in_blocks` says which.
+
+**Tests.** `a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_back` and
+`one_box_near_storage_rent_is_renewed_by_consolidating_and_a_fresh_one_is_not`, each seen to fail with the old
+`send.rs`; `a_payment_spends_no_extra_box_when_none_is_near_storage_rent`;
+`the_boxes_near_storage_rent_are_listed_nearest_first_and_each_is_marked_with_when_it_is_open_to_it`;
+`a_receipt_whose_box_is_open_to_storage_rent_within_a_week_is_not_accepted` (the refusal, on its own). In the app:
+`aBoxNearStorageRentIsCountedAndOneAYearAwayOrNotYetMarkedIsNot`.
+The four kept `wallet send` answers the app is tested on (`vectors/app/send-*.json`) carry the new `renewed`.
+**Run:** `cargo tests` (1029 passed) and clippy clean; the app's 48 tests, `compileCommonMainKotlinMetadata` and
+`:app:compileDebugKotlin` pass.
+**Not run:** this build on a phone; a sync, a receipt or a renewing payment against a live node. The refusal of a
+receipt near rent is tested on its own, not through `accept` against a node with a proven box.

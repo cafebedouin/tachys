@@ -60,6 +60,7 @@ fun Detail(core: Core, w: WalletView, onBoxes: () -> Unit, onPending: () -> Unit
             Text("Boxes", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text(if (w.boxes == 0) "none  ›" else "${w.boxes}  ›", color = if (w.boxes == 0) Dim else Accent, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         }
+        if (w.rentSoon > 0) Text((if (w.rentSoon == 1) "One box is" else "${w.rentSoon} boxes are") + " near storage rent, after which miners may take a fee from them, or the whole box if it holds little ERG. The next payment from this wallet renews them, or renew them under Boxes.", color = Accent, fontSize = 13.sp)
     }
     if (w.tokens.isNotEmpty()) CardBox {
         Row { Text("${w.tokens.size} ", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold); Text(if (w.tokens.size == 1) "token" else "tokens", color = Accent, fontSize = 22.sp, fontWeight = FontWeight.Bold) }
@@ -80,6 +81,8 @@ fun Detail(core: Core, w: WalletView, onBoxes: () -> Unit, onPending: () -> Unit
 @Composable
 fun Boxes(core: Core, w: WalletView, busy: Boolean, consolidate: ((String) -> Unit) -> Unit) {
     val boxes = remember(w) { core.boxes() }
+    // one box alone is spent only to renew it, when it is near storage rent
+    val renewOne = boxes.size == 1 && rentNear(boxes[0].rentAt, w.provenAt)
     var result by remember { mutableStateOf("") }
     CardBox {
         Text("Boxes", color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -87,13 +90,13 @@ fun Boxes(core: Core, w: WalletView, busy: Boolean, consolidate: ((String) -> Un
         Spacer(Modifier.height(10.dp))
         when {
             w.readOnly -> Text("A read-only wallet holds no key, so it cannot consolidate.", color = Color.White, fontSize = 14.sp)
-            boxes.size < 2 -> Text(if (boxes.isEmpty()) "No boxes yet." else "One box: nothing to consolidate.", color = Color.White, fontSize = 14.sp)
-            else -> Pill(if (busy) "Consolidating…" else "Consolidate ${minOf(boxes.size, 60)} boxes into one", Accent, Color.Black, Modifier.fillMaxWidth()) {
+            boxes.size < 2 && !renewOne -> Text(if (boxes.isEmpty()) "No boxes yet." else "One box: nothing to consolidate.", color = Color.White, fontSize = 14.sp)
+            else -> Pill(if (busy) "Consolidating…" else if (renewOne) "Renew this box" else "Consolidate ${minOf(boxes.size, 60)} boxes into one", Accent, Color.Black, Modifier.fillMaxWidth()) {
                 consolidate { r ->
                     val j = try { JSONObject(r) } catch (e: Exception) { null }
                     result = when (j?.optString("state")) {
-                        "sent" -> { core.remember("out", "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx"), dir = w.dir); "Sent. The new box shows here once it is in a block; until then these boxes are held for it (see Pending)." }
-                        "unsure" -> { core.remember("out", "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx"), dir = w.dir); "Signed, but the node did not answer, so it may or may not have gone out. The next sync will settle it. Do not consolidate again until then." }
+                        "sent" -> { core.remember("out", if (renewOne) "a box renewed" else "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx"), dir = w.dir); "Sent. The new box shows here once it is in a block; until then these boxes are held for it (see Pending)." }
+                        "unsure" -> { core.remember("out", if (renewOne) "a box renewed" else "${minOf(boxes.size, 60)} boxes into one", w.address, "", "consolidation", tx = j.optString("tx"), dir = w.dir); "Signed, but the node did not answer, so it may or may not have gone out. The next sync will settle it. Do not consolidate again until then." }
                         else -> j?.optString("error")?.takeIf { it.isNotEmpty() } ?: r.lines().lastOrNull { it.isNotBlank() } ?: "not sent"
                     }
                 }
@@ -107,6 +110,8 @@ fun Boxes(core: Core, w: WalletView, busy: Boolean, consolidate: ((String) -> Un
             Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                 Text(shown(b.nano, 9) + " ERG" + when (b.tokens) { 0 -> ""; 1 -> " · 1 token"; else -> " · ${b.tokens} tokens" }, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Text(b.id.take(12) + "…" + b.id.takeLast(8) + "  ·  " + (if (b.confirmedAt > 0) "confirmed at block ${b.confirmedAt}" else "seen, not confirmed yet"), color = Dim, fontSize = 13.sp)
+                // two-minute blocks: 720 a day
+                if (rentNear(b.rentAt, w.provenAt)) Text(if (b.rentAt <= w.provenAt) "open to storage rent now" else "open to storage rent in about ${maxOf(1, (b.rentAt - w.provenAt) / 720)} days", color = Accent, fontSize = 13.sp)
             }
         }
     }

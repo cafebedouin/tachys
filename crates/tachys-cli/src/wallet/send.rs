@@ -577,10 +577,20 @@ pub(super) fn babel_paid_built(s: &Wanted) -> Result<Built, Fail> {
 /// wallet consolidate: every tracked box into one, back to ourselves.
 pub(super) fn consolidation_built(s: &Wanted) -> Result<Built, Fail> {
     let (inputs, my_tree, fee, height) = (&s.inputs, &s.my_tree, s.fee, s.height);
-    // every tracked box (up to 60) into one box back to ourselves: fewer boxes means smaller proofs later
-    let boxes: Vec<ErgoBox> = inputs.iter().take(60).cloned().collect();
-    if boxes.len() < 2 {
-        return Err("nothing to consolidate: fewer than two boxes".into());
+    // every tracked box (up to 60, the oldest first: those nearest storage rent) into one box back to ourselves:
+    // fewer boxes means smaller proofs later, and every box spent starts its four years again
+    let mut boxes: Vec<ErgoBox> = inputs.to_vec();
+    boxes.sort_by_key(|b| b.creation_height);
+    boxes.truncate(60);
+    // one box alone is spent only to renew it, when it is near storage rent
+    if boxes.len() < 2
+        && !boxes
+            .first()
+            .is_some_and(|b| rent_in(height, b.creation_height) < RENT_MARGIN)
+    {
+        return Err(
+            "nothing to consolidate: fewer than two boxes, and none near storage rent".into(),
+        );
     }
     let total: u64 = boxes.iter().map(|b| *b.value.as_u64()).sum();
     let mut sums: Vec<(TokenId, u64)> = vec![];
@@ -772,6 +782,77 @@ pub(super) fn with_a_released_coin(
         }
         _ => selection,
     })
+}
+
+/// A wallet used once a year must not lose coins to storage rent between payments. So a payment also spends the
+/// wallet's boxes that are near it (up to twenty, the oldest first), and gives their value and tokens straight back
+/// as one box of change made now: what leaves the wallet, and what the spending policy counts, is the same. Answers
+/// the selection and the ids of the boxes it added.
+pub(super) fn with_ageing_coins(
+    selection: BoxSelection<ErgoBox>,
+    inputs: &[ErgoBox],
+    height: u32,
+) -> Result<(BoxSelection<ErgoBox>, Vec<String>), Fail> {
+    let chosen: Vec<BoxId> = selection.boxes.iter().map(|b| b.box_id()).collect();
+    let mut ageing: Vec<&ErgoBox> = inputs
+        .iter()
+        .filter(|b| {
+            !chosen.contains(&b.box_id()) && rent_in(height, b.creation_height) < RENT_MARGIN
+        })
+        .collect();
+    ageing.sort_by_key(|b| b.creation_height);
+    // what the change box would hold with one more box in it; None if that cannot be one box
+    let with = |value: u64, tokens: &[(TokenId, u64)], b: &ErgoBox| {
+        let value = value.checked_add(*b.value.as_u64())?;
+        let mut tokens = tokens.to_vec();
+        for t in b.tokens.iter().flat_map(|ts| ts.iter()) {
+            match tokens.iter_mut().find(|x| x.0 == t.token_id) {
+                Some(x) => x.1 = x.1.checked_add(*t.amount.as_u64())?,
+                None => tokens.push((t.token_id, *t.amount.as_u64())),
+            }
+        }
+        // (a box holds at most 4096 bytes: sixty kinds of token stay well inside it)
+        (value <= i64::MAX as u64
+            && tokens.len() <= 60
+            && tokens.iter().all(|x| x.1 <= i64::MAX as u64))
+        .then_some((value, tokens))
+    };
+    let (mut value, mut tokens, mut boxes, mut renewed) =
+        (0u64, vec![], selection.boxes.as_vec().clone(), vec![]);
+    for b in ageing {
+        if renewed.len() == 20 {
+            break;
+        }
+        if let Some((v, t)) = with(value, &tokens, b) {
+            (value, tokens) = (v, t);
+            boxes.push(b.clone());
+            renewed.push(String::from(b.box_id()));
+        }
+    }
+    if renewed.is_empty() {
+        return Ok((selection, renewed));
+    }
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter_map(|(id, a)| {
+            Some(Token {
+                token_id: id,
+                amount: TokenAmount::try_from(a).ok()?,
+            })
+        })
+        .collect();
+    let mut change = selection.change_boxes.clone();
+    change.push(ErgoBoxAssetsData {
+        value: BoxValue::try_from(value).map_err(|_| "value".to_string())?,
+        tokens: BoxTokens::from_vec(tokens).ok(),
+    });
+    Ok((
+        BoxSelection {
+            boxes: boxes.try_into().map_err(|_| "box list".to_string())?,
+            change_boxes: change,
+        },
+        renewed,
+    ))
 }
 
 /// The library pays the fee to mainnet's fee script. A network with another reward delay has
@@ -1053,6 +1134,19 @@ pub(super) fn cmd_send(c: &Ctx, o: Open) -> Ended {
         _ => payment_built(&s)?,
     };
     let selection = with_a_released_coin(selection, &s.inputs, &w.done)?;
+    // a plain payment or a burn renews the boxes near storage rent (consolidating spends them all already; a payment
+    // whose fee is paid in a token is left as its offer was worked out)
+    let (selection, renewed) = if sub == "burn"
+        || (sub == "send" && (s.babel_token.is_empty() || !s.mint_name.is_empty()))
+    {
+        with_ageing_coins(selection, &s.inputs, s.height)?
+    } else {
+        (selection, vec![])
+    };
+    if !renewed.is_empty() {
+        say!("renewing {} of this wallet's boxes that are near storage rent: their coins come straight back as change", renewed.len());
+    }
+    crate::out::set("renewed", &renewed);
     let (height, v_fee, fee) = (s.height, s.v_fee, s.fee);
     let mut tb = TxBuilder::new(selection.clone(), outs, height, v_fee, addr.clone());
     if !burn.is_empty() {

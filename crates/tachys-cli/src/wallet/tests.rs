@@ -713,3 +713,185 @@ fn a_request_is_not_signed_when_there_is_no_agreed_tip_to_measure_storage_rent_f
     assert!(refused.contains("no agreed chain tip"), "{refused}");
     let _ = std::fs::remove_dir_all(&st);
 }
+
+/// Puts beside what `state` tracks a box of `value` made at `made`, holding `tokens`, and with an id below `below` if
+/// one is given (box selection takes the greatest id first). Answers its id.
+fn put_box(st: &str, value: u64, made: u32, tokens: &[Token], below: Option<&str>) -> String {
+    let path = format!("{st}/wallet.json");
+    let mut w = crate::walletfile::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let b = (1u16..)
+        .map(|i| {
+            let mut c = ErgoBoxCandidateBuilder::new(
+                BoxValue::try_from(value).unwrap(),
+                address(0).script().unwrap(),
+                made,
+            );
+            for t in tokens {
+                c.add_token(*t);
+            }
+            ErgoBox::from_box_candidate(&c.build().unwrap(), TxId::zero(), i).unwrap()
+        })
+        .find(|b| below.is_none_or(|x| String::from(b.box_id()).as_str() < x))
+        .unwrap();
+    let id = String::from(b.box_id());
+    w.boxes.insert(
+        id.clone(),
+        TrackedBox {
+            value,
+            tokens: tokens.len(),
+            assets: tokens
+                .iter()
+                .map(|t| Asset {
+                    id: String::from(t.token_id),
+                    amount: *t.amount.as_u64(),
+                })
+                .collect(),
+            confirmed_at: Some(1),
+            bytes: hex(&b.sigma_serialize_bytes().unwrap()),
+            ..Default::default()
+        },
+    );
+    std::fs::write(&path, crate::walletfile::text(&w).unwrap()).unwrap();
+    id
+}
+
+/// A wallet used once a year lost nothing to the payment, but could lose a box to storage rent between payments:
+/// nothing ever spent a box that box selection did not need.
+#[test]
+fn a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_back() {
+    let st = state("rent-renew");
+    let now = crate::network::checkpoint_header().height;
+    let fresh =
+        crate::walletfile::parse(&std::fs::read_to_string(format!("{st}/wallet.json")).unwrap())
+            .unwrap()
+            .boxes
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+    // an old box with a token, whose id comes after the fresh box's: the fresh box alone pays
+    let old = put_box(&st, ERG / 10, now - 900_000, &[token(7, 5)], Some(&fresh));
+    run(
+        &st,
+        &[
+            "send",
+            "--to",
+            &text(&address(1)),
+            "--nanoerg",
+            &ERG.to_string(),
+        ],
+    )
+    .unwrap();
+    let tx = signed(&st).unwrap();
+    let ins: Vec<String> = tx.inputs.iter().map(|i| String::from(i.box_id)).collect();
+    assert_eq!(
+        ins,
+        vec![fresh, old.clone()],
+        "the payment, then the old box"
+    );
+    let me = address(0).script().unwrap();
+    // given back as it was, in a box made now
+    let back: Vec<_> = tx
+        .outputs
+        .iter()
+        .filter(|o| o.ergo_tree == me && *o.value.as_u64() == ERG / 10)
+        .collect();
+    assert_eq!(back.len(), 1, "its own box of change");
+    assert_eq!(back[0].creation_height, now);
+    assert_eq!(
+        back[0].tokens.as_ref().map(|t| t.as_vec().clone()),
+        Some(vec![token(7, 5)])
+    );
+    assert_eq!(
+        tx.outputs
+            .iter()
+            .filter(|o| o.ergo_tree != me)
+            .map(|o| *o.value.as_u64())
+            .sum::<u64>(),
+        ERG + FEE,
+        "nothing more leaves"
+    );
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+#[test]
+fn a_payment_spends_no_extra_box_when_none_is_near_storage_rent() {
+    let st = state("rent-none");
+    let now = crate::network::checkpoint_header().height;
+    put_box(&st, ERG / 10, now - 700_000, &[], None);
+    run(
+        &st,
+        &[
+            "send",
+            "--to",
+            &text(&address(1)),
+            "--nanoerg",
+            &(ERG / 20).to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(signed(&st).unwrap().inputs.len(), 1);
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+/// Consolidating wanted two boxes, so a wallet with one old box had no way to renew it but paying itself.
+#[test]
+fn one_box_near_storage_rent_is_renewed_by_consolidating_and_a_fresh_one_is_not() {
+    let st = state("rent-one");
+    assert!(run(&st, &["consolidate"])
+        .unwrap_err()
+        .contains("fewer than two boxes"));
+    let path = format!("{st}/wallet.json");
+    let mut w = crate::walletfile::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    w.boxes.clear();
+    std::fs::write(&path, crate::walletfile::text(&w).unwrap()).unwrap();
+    let now = crate::network::checkpoint_header().height;
+    let old = put_box(&st, 10 * ERG, now - 1_000_000, &[], None);
+    run(&st, &["consolidate"]).unwrap();
+    let tx = signed(&st).unwrap();
+    assert_eq!(
+        tx.inputs
+            .iter()
+            .map(|i| String::from(i.box_id))
+            .collect::<Vec<_>>(),
+        vec![old]
+    );
+    assert!(tx
+        .outputs
+        .iter()
+        .any(|o| o.ergo_tree == address(0).script().unwrap()
+            && *o.value.as_u64() == 10 * ERG - FEE
+            && o.creation_height == now));
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+#[test]
+fn the_boxes_near_storage_rent_are_listed_nearest_first_and_each_is_marked_with_when_it_is_open_to_it(
+) {
+    let st = state("rent-list");
+    let now = crate::network::checkpoint_header().height;
+    let a = put_box(&st, ERG, now - 1_000_000, &[], None);
+    let b = put_box(&st, ERG, now - 1_051_300, &[], None);
+    put_box(&st, ERG, now - 700_000, &[], None);
+    let mut w =
+        crate::walletfile::parse(&std::fs::read_to_string(format!("{st}/wallet.json")).unwrap())
+            .unwrap();
+    let soon = rent_soon(&mut w, now);
+    assert_eq!(
+        soon,
+        vec![
+            (b.clone(), now - 1_051_300, 0),
+            (a.clone(), now - 1_000_000, 51_200)
+        ]
+    );
+    assert_eq!(
+        w.boxes[&a].rent_at,
+        (now - 1_000_000) as u64 + RENT_PERIOD as u64
+    );
+    assert!(
+        w.boxes.values().all(|x| x.rent_at > 0),
+        "every box is marked, near or not"
+    );
+    assert_eq!(rent_in(now, now), RENT_PERIOD);
+    let _ = std::fs::remove_dir_all(&st);
+}

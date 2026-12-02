@@ -19,6 +19,9 @@ fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
 ) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -159,6 +162,14 @@ pub(crate) struct TrackedBox {
     /// the box itself, in hex; it must hash to the id it is filed under to be used
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) bytes: String,
+    /// the height from which a miner may take storage rent from it: the creation height written in it and four
+    /// years. Written by each sync, for the app to read; 0 until then
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_zero"
+    )]
+    pub(crate) rent_at: u64,
     #[serde(flatten)]
     pub(crate) other: BTreeMap<String, serde_json::Value>,
 }

@@ -59,6 +59,43 @@ use self::request::*;
 use self::send::*;
 pub(crate) use self::settle::*;
 
+/// Blocks a box may stay unspent, counted from the creation height written in it, before a miner may take storage
+/// rent from it (about four years). One with less ERG than the rent is taken whole, its tokens with it.
+pub(crate) const RENT_PERIOD: u32 = 1_051_200;
+/// A box this near to rent is said to be so, renewed by the next payment, and not signed for when a request hands it
+/// back: about a year.
+pub(crate) const RENT_MARGIN: u32 = 262_800;
+/// A receipt whose box is open to rent within this many blocks (about a week) is not accepted: a miner may take it
+/// before the payee can move it.
+pub(crate) const RENT_REFUSE: u32 = 5_040;
+/// Blocks from `now` until a box made at `made` is open to storage rent; 0 if it already is.
+pub(crate) fn rent_in(now: u32, made: u32) -> u32 {
+    RENT_PERIOD.saturating_sub(now.saturating_sub(made))
+}
+/// Writes into each box the wallet keeps the height it is open to storage rent from (`rent_at`), and lists, nearest
+/// first, those open to it within `RENT_MARGIN` of `now`: (id, creation height, blocks left).
+pub(crate) fn rent_soon(w: &mut WalletFile, now: u32) -> Vec<(String, u32, u32)> {
+    let mut soon = vec![];
+    for (id, b) in w.boxes.iter_mut() {
+        let Some(made) = made_at(&b.bytes) else {
+            continue;
+        };
+        b.rent_at = made as u64 + RENT_PERIOD as u64;
+        let left = rent_in(now, made);
+        if left < RENT_MARGIN {
+            soon.push((id.clone(), made, left));
+        }
+    }
+    soon.sort_by_key(|x| x.2);
+    soon
+}
+/// The creation height written in a box the wallet keeps (as hex), if its bytes read as a box.
+pub(crate) fn made_at(bytes_hex: &str) -> Option<u32> {
+    unhex(bytes_hex)
+        .and_then(|b| ErgoBox::sigma_parse_bytes(&b).ok())
+        .map(|b| b.creation_height)
+}
+
 /// Does a spending condition name one of these keys? True wherever the key appears, alone or inside an AND, OR or
 /// threshold: if this wallet's signature can be part of what unlocks a box, the box is counted as this wallet's.
 pub(crate) fn names(

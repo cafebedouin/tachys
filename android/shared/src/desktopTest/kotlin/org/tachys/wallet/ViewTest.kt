@@ -27,6 +27,17 @@ class ViewTest {
         assertEquals(listOf(id('e')), w.expecting); assertEquals(listOf(id('f')), w.void)
     }
 
+    @Test fun aBoxNearStorageRentIsCountedAndOneAYearAwayOrNotYetMarkedIsNot() {
+        // a file from before the core marked boxes: nothing to go on, nothing said
+        assertEquals(0, view().rentSoon)
+        val w = JSONObject(kept); val boxes = w.getJSONObject("boxes"); val ids = boxes.keys().asSequence().toList()
+        // the file was proven at 106: one box open to rent in a thousand blocks, one only after a year
+        boxes.getJSONObject(ids[0]).put("rent_at", 106L + 1_000)
+        boxes.getJSONObject(ids[1]).put("rent_at", 106L + RENT_MARGIN)
+        assertEquals(1, view(w.toString()).rentSoon)
+        assertTrue("open to it already", rentNear(100L, 106)); assertFalse("not marked", rentNear(0L, 106))
+    }
+
     @Test fun aTokenIsSummedOverTheConfirmedBoxesAndNamedByTheListTheAppShips() {
         val tokens = view().tokens
         assertEquals(listOf(id('a'), id('b')), tokens.map { it.id })

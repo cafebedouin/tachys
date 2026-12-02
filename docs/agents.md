@@ -37,17 +37,19 @@ Every answer carries `v` (now 1) and `ok`, which is true exactly when the exit c
 will not help), `no_tip`, `no_node`, `not_proven` (the network; try again later), `not_yet` (ask again after a
 block), `timeout`, `node_refused`, `outcome_unknown`, `misuse`, `failed`.
 
-- `balance`: `{"ok":true,"proven":true,"complete":true,"address":…,"erg":"0.564200000","nanoerg":564200000,"unconfirmed_nanoerg":0,"tokens":[{"id":…,"amount":…}],"boxes":2,"waiting":[],"settled":[],"tip_height":…,"network":…}`.
+- `balance`: `{"ok":true,"proven":true,"complete":true,"address":…,"erg":"0.564200000","nanoerg":564200000,"unconfirmed_nanoerg":0,"tokens":[{"id":…,"amount":…}],"boxes":2,"waiting":[],"settled":[],"tip_height":…,"network":…,"rent_soon":[]}`.
   The chain tip came from several peers and was checked for work. The nodes were asked what the wallet's addresses
   hold, and every box counted was proven unspent against that chain. `nanoerg`, `erg`, `boxes` and `tokens` count only
   boxes confirmed under that tip, which is what can be spent; `unconfirmed_nanoerg` is what sits beside them, not
   inside them, in boxes proven only in a block one node has shown above it. `complete` is false if a node did not answer
   for an address. `waiting` lists payments of this wallet not yet in a block (their coins are held back);
-  `settled` what became of any that were settled by this call.
+  `settled` what became of any that were settled by this call. `rent_soon` lists boxes (`id`, `rent_in_blocks`) a
+  miner may take storage rent from within about a year: the next `pay` renews them, spending them and giving their
+  coins straight back as change (what it leaves the wallet, and the policy counts, is the same).
 - `pay`: `{"ok":true,"tx":…,"receipt":…,"to":…,"nanoerg":…,"fee_nanoerg":1100000,"purpose":…}`. The
   payment is broadcast, not yet in a block. Give `receipt` to the payee.
   A refusal looks like `{"ok":false,"refused":"over the per-payment limit: …"}`.
-- `accept`: `{"ok":true,"accepted":true,"reason":…,"confirmations":N,"receipt":{"box":…,"nanoerg":…,"tokens":[…],"first_seen":true,"pending":null}}`
+- `accept`: `{"ok":true,"accepted":true,"reason":…,"confirmations":N,"receipt":{"box":…,"nanoerg":…,"tokens":[…],"first_seen":true,"pending":null,"rent_in_blocks":…}}`
   plus the balance fields. A receipt is accepted only if the box is proven unspent, under a tip the peers agree
   on, and pays this wallet. **That is all `accepted` says.** Whether it is the payment you were owed is for you to
   check: `receipt.nanoerg` and `receipt.tokens` are what that one box holds, and `receipt.first_seen` is false for
@@ -56,6 +58,10 @@ block), `timeout`, `node_refused`, `outcome_unknown`, `misuse`, `failed`.
   held payment would make the box hold, read from the signed payment: not on chain, and `accepted` is false. Until the payment
   is in a block the answer is `ok:false`, `accepted:false`, exit 1, `code:"not_yet"`; so it is while only the node
   has shown the block it is in. Ask again after a block (about two minutes on mainnet), or use `wait`.
+  `receipt.rent_in_blocks` counts the blocks until a miner may take storage rent from the box, which runs from the
+  creation height the payer wrote in it. A box open to it now or within a week (5040 blocks) is not accepted
+  (`code:"failed"`): it may be swept, whole if it holds little ERG, before you can move it. It stays in the wallet;
+  a `pay` renews it.
   `confirmations` is a lower bound; for a large payment wait for more. One confirmation can be undone: if a longer
   chain without that block takes over, the answer turns to `not_yet` with a `refused` that says the box was undone
   (its state in `wallet receive` is `undone`). Treat a payment you counted as not paid until it is accepted again;
