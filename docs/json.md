@@ -99,7 +99,8 @@ see below.
 
 **`wallet new | restore | watch | derive`** — `address`; `watch` adds `watch`; `name` gives `name`; `encrypt` gives `sealed`; `new` adds `birthday`, `sealed`; `restore` adds `restored`
 (`new`, `upgraded`, `resealed`). **`wallet address`** — `addresses`, and `added` with `--add`. **`wallet pubkey`** —
-`hex`, `base58`. **`wallet promise`** — `promised` (box ids), `nanoerg`, `tokens`. **`wallet mnemonic`** — `mnemonic`
+`path` (`m/44'/429'/0'/0`, the node EIP-3 names), `hex`, `base58`, `recorded` (the showing was appended to
+`pubkey-shown` beside the wallet). **`wallet promise`** — `promised` (box ids), `nanoerg`, `tokens`. **`wallet mnemonic`** — `mnemonic`
 (the command exists to show it; it is refused under a spending policy).
 
 **`boxes`** — `proven_at`, `unspent`, `nanoerg`, and `checked` (`id`, `height`, `state`: `unspent`, `absent`, `undecodable`).
