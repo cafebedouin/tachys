@@ -5,6 +5,7 @@ members = [
     "crates/tachys-net",
     "crates/tachys-cli",
     "crates/tachys-c",
+    "crates/tachys-pq",
     "vendor/arkadianet-codec/ergo-primitives",
     "vendor/arkadianet-codec/ergo-ser",
     "vendor/arkadianet-codec/ergo-p2p",

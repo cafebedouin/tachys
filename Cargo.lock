@@ -2062,6 +2062,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachys-pq"
+version = "0.0.1"
+dependencies = [
+ "hex",
+ "hmac",
+ "k256",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "tachys-verify"
 version = "0.0.2"
 dependencies = [
