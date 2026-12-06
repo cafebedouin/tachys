@@ -1788,3 +1788,22 @@ phrase, reads them back as an importer does, checks the record), seen to fail wi
 **Run:** `cargo tests` (1030 passed) and clippy clean.
 **Not run:** the app's Show public key screen (it shows the `base58` field, which carries the new node).
 
+
+## 77. A first run on testnet stopped at height 670,209: the difficulty-step check held testnet to mainnet's rule
+
+A first run links every header since the release checkpoint, and each must follow the one before at the chain's own
+difficulty (`tip::continues`). That check allowed a change only at an epoch's first block and only between half and
+one and a half times, EIP-37's limit. The node applies EIP-37 on mainnet alone (`HeadersProcessor.scala:340`:
+`isMainNet && height >= 844,673`); testnet keeps the earlier rule, which has no limit on a rise. Testnet's difficulty
+went from 1 to 2 at height 670,209 (an epoch's first block), and every first run on testnet stopped there.
+
+- *Now* a rise at an epoch's first block is unlimited off mainnet (`continues_with`, `judge_with`, `step_limited`),
+  and a fall is still held to half on every network: a cheaper chain is what a forger wants, and a rise only makes
+  forging dearer. The first fix dropped both limits off mainnet; the forged-chain and witness tests went red on it
+  (they forge cheaper chains on a private network), which is why the fall limit stays.
+- Found while testing a wallet's migration to a post-quantum vault on testnet (skunkyard
+  `research/pq/wallet-migration/`).
+
+**Tests.** `off_mainnet_the_first_block_of_an_epoch_may_rise_by_any_factor_but_fall_only_by_half`; the forged-chain and
+witness tests unchanged and green. **Run:** `cargo tests` (1031 passed) and clippy clean; a fresh first run on testnet
+links ("verdict: Agreed") where it stopped at 670,209 before.
