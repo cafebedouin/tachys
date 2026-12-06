@@ -1763,3 +1763,28 @@ The four kept `wallet send` answers the app is tested on (`vectors/app/send-*.js
 `:app:compileDebugKotlin` pass.
 **Not run:** this build on a phone; a sync, a receipt or a renewing payment against a live node. The refusal of a
 receipt near rent is tested on its own, not through `accept` against a node with a proven box.
+
+## 76. The extended public key is the one EIP-3 names
+
+`wallet pubkey` exported the account node `m/44'/429'/0'` (depth byte 3). EIP-3 ("Export and import of public keys")
+names `m/44'/429'/0'/0`, depth byte 4, and the importers read whatever they are given as that node, so they took the
+addresses as its direct children: ergo-appkit 6.0.1 (`Bip32Serialization.parseExtendedPublicKey`, then
+`Address.createEip3Address`) and Nautilus (`HdKey.fromPublicKey`, its pinned `@fleet-sdk/wallet` 0.12.0) each showed
+0 of 3 of the wallet's addresses from it, the same wrong ones. Run, not read; the runs are in the skunkyard repo,
+`research/pq/xpub-interop/`. (Finding 44 set aside a review point that the child number should be hardened. For the
+old node BIP32 would have written `0x80000000`, so the point was right in BIP32's terms; for the node exported now the
+child number is 0, as BIP32 and appkit both write.)
+
+- *Now* it exports `m/44'/429'/0'/0`, with the fingerprint of `m/44'/429'/0'`; the hex is byte-identical to appkit's
+  `serializeExtendedPublicKeyBip32`, and appkit and Nautilus derive the wallet's addresses from it. The answer adds
+  `path` and says in a line that whoever holds the key sees every address, including ones not used yet.
+- *A record.* Each showing is appended to `pubkey-shown` beside the wallet (owner-only). The account node's chain code
+  now stays on the device; a post-quantum move that proves ownership by revealing a chain code should use a node
+  whose chain code never left it, and the record says which have. Showing the key still takes no turn at the wallet.
+- A key exported before this change shows other addresses in any importer; export it again.
+
+**Tests.** `the_public_key_is_the_one_eip3_names_and_its_showing_is_recorded` (pins appkit's bytes for the test
+phrase, reads them back as an importer does, checks the record), seen to fail with the old `cmd_pubkey`.
+**Run:** `cargo tests` (1030 passed) and clippy clean.
+**Not run:** the app's Show public key screen (it shows the `base58` field, which carries the new node).
+

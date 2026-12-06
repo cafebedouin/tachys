@@ -228,6 +228,48 @@ fn with_json_stdout_is_one_object_and_the_sentences_go_to_stderr() {
     assert_eq!(listed["addresses"], serde_json::json!([j["address"]]));
 }
 
+/// `wallet pubkey` exports the node EIP-3 names, m/44'/429'/0'/0 with depth byte 4: the bytes ergo-appkit 6.0.1's
+/// `Bip32Serialization.serializeExtendedPublicKeyBip32` writes for the test phrase, which an importer reads as the
+/// parent of the wallet's addresses. Each showing is recorded beside the wallet.
+#[test]
+fn the_public_key_is_the_one_eip3_names_and_its_showing_is_recorded() {
+    const APPKIT: &str = "0488b21e04ec8e3879000000008239d289f09dde1c20c2d2d1b5b2eeae86c671e3118a485d96994f92f8423bf003f60ea0587c50f1c01de17680decdb8024bd80c0a2e77c7c938dce22d2c14ecd2";
+    let st = funded("pubkey");
+    let j = tachys(&["wallet", "pubkey", "--state", &st, "--json"]).json();
+    assert_eq!(
+        (&j["ok"], &j["path"], &j["hex"], &j["recorded"]),
+        (
+            &Value::Bool(true),
+            &"m/44'/429'/0'/0".into(),
+            &APPKIT.into(),
+            &Value::Bool(true)
+        )
+    );
+    // read back as an importer does: the key at bytes 45..78 and the chain code at 13..45 are the parent of
+    // every address, so child i is address i
+    let b: Vec<u8> = (0..APPKIT.len() / 2)
+        .map(|i| u8::from_str_radix(&APPKIT[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(b[4], 4, "depth byte");
+    let x = ergo_lib::wallet::ext_pub_key::ExtPubKey::new(
+        b[45..78].try_into().unwrap(),
+        b[13..45].try_into().unwrap(),
+        DerivationPath::from_str("m/44'/429'/0'/0").unwrap(),
+    )
+    .unwrap();
+    for i in 0..3 {
+        let child = x
+            .derive(DerivationPath::from_str(&format!("m/44'/429'/0'/0/{i}")).unwrap())
+            .unwrap();
+        assert_eq!(Address::from(child), address(i));
+    }
+    let shown = std::fs::read_to_string(format!("{st}/pubkey-shown")).unwrap();
+    assert!(
+        shown.lines().count() == 1 && shown.trim_end().ends_with(" m/44'/429'/0'/0"),
+        "{shown:?}"
+    );
+}
+
 #[test]
 fn a_refusal_is_ok_false_with_the_reason_and_the_exit_code() {
     let st = dir("refusals");

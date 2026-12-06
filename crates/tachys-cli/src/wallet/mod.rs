@@ -525,7 +525,7 @@ pub(crate) fn wallet(args: &[String]) -> Ended {
         "name" => cmd_name(&c, o),
         "address" => cmd_address(&c, o),
         "mnemonic" => cmd_mnemonic(&c, o),
-        "pubkey" => cmd_pubkey(o),
+        "pubkey" => cmd_pubkey(&c, o),
         "promise" => cmd_promise(&c, o),
         // a refusal comes back as the reason; here it is given the words it is known by
         "request" => cmd_request(&c, o).map_err(|f| { if let Some(m) = &f.msg { say!("request refused: {m}"); } Fail::said(f.code) }),
@@ -1008,7 +1008,7 @@ fn cmd_mnemonic(c: &Ctx, o: Open) -> Ended {
 }
 
 /// wallet pubkey: the extended public key, for a watching wallet.
-fn cmd_pubkey(o: Open) -> Ended {
+fn cmd_pubkey(c: &Ctx, o: Open) -> Ended {
     let Open {
         phrase,
         no_phrase,
@@ -1016,8 +1016,12 @@ fn cmd_pubkey(o: Open) -> Ended {
         addr,
         ..
     } = o;
-    // The extended public key at m/44'/429'/0', laid out as ergo-appkit's Bip32Serialization does: it lets
-    // another wallet watch every address of this one without being able to spend.
+    // The extended public key of m/44'/429'/0'/0, the node EIP-3 ("Export and import of public keys") names for
+    // export, with depth byte 4 and child number 0, laid out as ergo-appkit's Bip32Serialization writes it. It lets
+    // another wallet watch every address of this one without being able to spend. Importers (appkit, Nautilus)
+    // derive the addresses as direct children of whatever key they are given, so a key of any other node shows
+    // them other addresses. Exporting the change node, not the account node, also keeps the account node's chain
+    // code on this device, which a post-quantum rescue that proves ownership by revealing a chain code can use.
     use sha2::Digest;
     let Some(p) = phrase.as_deref() else {
         return Err(crate::out::Fail::new(
@@ -1025,30 +1029,32 @@ fn cmd_pubkey(o: Open) -> Ended {
             no_phrase.to_string(),
         ));
     };
+    const PATH: &str = "m/44'/429'/0'/0";
     let at = |path: &str| {
         ExtSecretKey::derive_master(Mnemonic::to_seed(p, ""))
             .ok()
             .and_then(|m| m.derive(DerivationPath::from_str(path).ok()?).ok())
             .and_then(|k| k.public_key().ok())
     };
-    let (Some(parent), Some(grand)) = (at("m/44'/429'/0'"), at("m/44'/429'")) else {
+    let (Some(node), Some(parent)) = (at(PATH), at("m/44'/429'/0'")) else {
         return Err(crate::out::Fail::new(
             1,
             "key derivation failed".to_string(),
         ));
     };
-    let finger = ripemd::Ripemd160::digest(sha2::Sha256::digest(grand.pub_key_bytes()));
+    let finger = ripemd::Ripemd160::digest(sha2::Sha256::digest(parent.pub_key_bytes()));
     let mut out: Vec<u8> = if net().testnet {
         vec![0x04, 0x35, 0x87, 0xCF]
     } else {
         vec![0x04, 0x88, 0xB2, 0x1E]
     };
-    out.push(3);
+    out.push(4);
     out.extend(&finger[..4]);
     out.extend([0u8; 4]);
-    out.extend(parent.chain_code());
-    out.extend(parent.pub_key_bytes());
-    // check what is about to be shown: read the key back out of those bytes and derive the first address from it
+    out.extend(node.chain_code());
+    out.extend(node.pub_key_bytes());
+    // check what is about to be shown the way an importer reads it: the key and chain code out of those bytes,
+    // taken as m/44'/429'/0'/0, and its child 0 must be this wallet's first address
     let back = <[u8; 33]>::try_from(&out[45..78])
         .ok()
         .zip(<[u8; 32]>::try_from(&out[13..45]).ok())
@@ -1056,7 +1062,7 @@ fn cmd_pubkey(o: Open) -> Ended {
             ergo_lib::wallet::ext_pub_key::ExtPubKey::new(
                 k,
                 c,
-                DerivationPath::from_str("m/44'/429'/0'").ok()?,
+                DerivationPath::from_str(PATH).ok()?,
             )
             .ok()
         })
@@ -1071,16 +1077,39 @@ fn cmd_pubkey(o: Open) -> Ended {
             "public key does not lead back to this wallet's address; not shown".to_string(),
         ));
     }
-    crate::out::set(
-        "hex",
-        out.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-    );
-    crate::out::set("base58", bs58::encode(&out).with_check().into_string());
-    say!(
-        "hex {}",
-        out.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
-    say!("base58 {}", bs58::encode(&out).with_check().into_string());
+    // Keep a record beside the wallet that this key has been shown. Whoever holds it can link every address of the
+    // wallet, and its chain code is no longer a secret only this device knows, so a later move to post-quantum keys
+    // that proves ownership by revealing a chain code must not use this node. The record is its own file, so showing
+    // the key still takes no turn at the wallet (it can be shown beside a sync).
+    let when = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let recorded = {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new();
+        f.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            f.mode(0o600);
+        }
+        f.open(format!("{}/pubkey-shown", c.state))
+            .and_then(|mut f| writeln!(f, "{when} {PATH}"))
+    };
+    let hex = out.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let b58 = bs58::encode(&out).with_check().into_string();
+    crate::out::set("path", PATH);
+    crate::out::set("hex", &hex);
+    crate::out::set("base58", &b58);
+    crate::out::set("recorded", recorded.is_ok());
+    say!("path {PATH}");
+    say!("hex {hex}");
+    say!("base58 {b58}");
+    say!("whoever holds this key can see every address of this wallet, including ones not used yet; it cannot spend");
+    if let Err(e) = recorded {
+        say!("not recorded in {}/pubkey-shown ({e})", c.state);
+    }
     Ok(())
 }
 
