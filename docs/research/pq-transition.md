@@ -21,7 +21,7 @@ research repository (`research/pq/`).
   depth-3 node whose extended public key was shown can be revealed by anyone holding a key-recovery oracle. A node
   nobody has seen does not land on the box key.
 
-## A finding about this wallet: `wallet pubkey` exports depth 3
+## A finding about this wallet: `wallet pubkey` exported depth 3 (fixed on main, PR #3)
 
 `wallet pubkey` (`crates/tachys-cli/src/wallet/mod.rs`, `cmd_pubkey`) shows the extended public key of
 `m/44'/429'/0'`, so the serialized depth byte is 3. Two consequences, both from reading the code:
@@ -36,17 +36,19 @@ research repository (`research/pq/`).
    `Address.createEip3Address(index, …, key)` then derives child `index` directly. An appkit-based watcher fed
    tachys's key would compute `m/44'/429'/0'/i`, not `m/44'/429'/0'/0/i`, so it would show other addresses. This is
    read, not run. What appkit itself exports is depth 4 (`serializeExtendedPublicKeyToHex` derives
-   `eip3DerivationParent()` first; its test vector's depth byte is `04`). Nautilus and the mobile wallet also keep
-   depth 4 (skunkyard `skunks/pqwallet/XPUB-DEPTH-SURVEY.md`).
+   `eip3DerivationParent()` first; its test vector's depth byte is `04`). Nautilus also exports that node, but writes
+   its depth byte as 0.
 
-Exporting `m/44'/429'/0'/0` (depth 4) instead would fix both. It is a behaviour change: a watcher that already holds
-a depth-3 key from tachys would need the new one, and the right choice depends on which watchers people actually
-use. So it is the maintainer's call, and nothing is changed here.
+**Fixed on main (PR #3, 2026-12-05, finding 76):** `wallet pubkey` now exports `m/44'/429'/0'/0` with depth byte 4,
+byte-identical to appkit's export, and appends each showing to `pubkey-shown` beside the wallet, the record item 1
+below needs. Point 2 was then run, not only read: appkit and Nautilus each showed 0 of 3 right addresses from the
+old key and 3 of 3 from the new (skunkyard `research/pq/xpub-interop/`). A key exported before the fix has to be
+exported again.
 
 ## Next, in order
 
 1. An exposure report for the wallet's own boxes: which keys are public on chain (all P2PK), whether an extended key
-   was ever exported (tachys can record that when `wallet pubkey` runs), and therefore the deepest safe rescue node.
+   was ever exported (`pubkey-shown`, recorded since PR #3), and therefore the deepest safe rescue node.
 2. A receive option to a hash-committed vault address derived by rule B, on testnet only, behind a flag.
 3. The sign-once guard for one-time keys, ported from the TypeScript signer (`UsedStore`). It records what it signed
    before broadcast and refuses a second message under the same key. This matters for a light wallet because a node
