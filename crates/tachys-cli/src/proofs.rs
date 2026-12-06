@@ -917,8 +917,12 @@ pub(crate) fn extend_chain(
             break;
         };
         match fresh.iter().find(|h| {
-            tachys_verify::tip::continues(&tip, h, chain_params().epoch_length)
-                && header_ok(h, &anchor, now).is_ok()
+            tachys_verify::tip::continues_with(
+                &tip,
+                h,
+                chain_params().epoch_length,
+                crate::network::step_limited(),
+            ) && header_ok(h, &anchor, now).is_ok()
         }) {
             Some(h) => {
                 chain.insert(0, h.clone());

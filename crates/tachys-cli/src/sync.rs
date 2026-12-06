@@ -111,7 +111,7 @@ pub(crate) fn by_work(
     max_age_ms: u64,
     epoch_length: u32,
 ) -> Result<Header, Vec<String>> {
-    use tachys_verify::tip::{candidates, judge, TipView};
+    use tachys_verify::tip::{candidates, judge_with, TipView};
     let newest_first = |v: &PeerView| {
         let mut c = v.suffix.clone();
         c.sort_by_key(|h| std::cmp::Reverse(h.height));
@@ -135,7 +135,17 @@ pub(crate) fn by_work(
         else {
             continue;
         };
-        match judge(&chain, &tips, &[], 6, quorum, epoch_length, now, max_age_ms) {
+        match judge_with(
+            &chain,
+            &tips,
+            &[],
+            6,
+            quorum,
+            epoch_length,
+            now,
+            max_age_ms,
+            crate::network::step_limited(),
+        ) {
             Ok(a) => return Ok(chain[a.ahead].clone()),
             Err(why) => refusals.push(format!("height {}: {why:?}", top.height)),
         }

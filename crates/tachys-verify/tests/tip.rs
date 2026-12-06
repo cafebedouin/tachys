@@ -381,6 +381,34 @@ fn a_header_added_to_an_agreed_chain_must_carry_its_difficulty() {
 }
 
 #[test]
+fn off_mainnet_the_first_block_of_an_epoch_may_rise_by_any_factor_but_fall_only_by_half() {
+    // testnet keeps the rule from before EIP-37, which does not limit a rise: it went from 1 to 2 at 670,209
+    let c = real();
+    let (mut parent, mut child) = (c[1].clone(), c[0].clone());
+    parent.height = 128 * (parent.height / 128);
+    child.height = parent.height + 1;
+    child.n_bits = encode_compact_bits(&(difficulty(&parent) * 2)) as u32;
+    assert!(
+        !continues(&parent, &child, 128),
+        "mainnet's rule refuses a doubling"
+    );
+    assert!(
+        continues_with(&parent, &child, 128, false),
+        "the earlier rule allows it"
+    );
+    // a fall is still held to half on every network: a cheaper chain is what a forger wants
+    child.n_bits = encode_compact_bits(&(difficulty(&parent) / 4)) as u32;
+    assert!(!continues_with(&parent, &child, 128, false));
+    // off an epoch's first block the difficulty never changes, and the next height and parent still bind
+    child.n_bits = encode_compact_bits(&(difficulty(&parent) * 2)) as u32;
+    child.height = parent.height + 2;
+    assert!(!continues_with(&parent, &child, 128, false));
+    child.height = parent.height + 1;
+    child.parent_id = c[2].id;
+    assert!(!continues_with(&parent, &child, 128, false));
+}
+
+#[test]
 fn one_heavy_header_on_cheap_ones_is_not_a_heavy_chain() {
     // the forgery: nine headers at a thousandth of the difficulty, and on top one at the real chain's difficulty that
     // claims to open an epoch (so its difficulty "may change"). Ranked by its tip it looks as heavy as the real chain.
