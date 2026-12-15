@@ -555,7 +555,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "ergo-chain-types"
 version = "0.16.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "base16",
  "base64 0.22.1",
@@ -578,7 +578,7 @@ dependencies = [
 [[package]]
 name = "ergo-lib"
 version = "0.29.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "base16",
  "bitvec",
@@ -608,7 +608,7 @@ dependencies = [
 [[package]]
 name = "ergo-merkle-tree"
 version = "0.16.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "base16",
  "blake2",
@@ -625,7 +625,7 @@ dependencies = [
 [[package]]
 name = "ergo-nipopow"
 version = "0.16.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "base16",
  "bounded-integer",
@@ -701,7 +701,7 @@ dependencies = [
 [[package]]
 name = "ergotree-interpreter"
 version = "0.29.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "base16",
  "blake2",
@@ -734,7 +734,7 @@ dependencies = [
 [[package]]
 name = "ergotree-ir"
 version = "0.29.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "base16",
  "bnum",
@@ -872,7 +872,7 @@ dependencies = [
 [[package]]
 name = "gf2_192"
 version = "0.29.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "derive_more",
  "thiserror",
@@ -1845,7 +1845,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "sigma-ser"
 version = "0.20.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "bitvec",
  "bounded-vec",
@@ -1856,7 +1856,7 @@ dependencies = [
 [[package]]
 name = "sigma-util"
 version = "0.19.0"
-source = "git+https://github.com/ergoplatform/sigma-rust?rev=688511dff3e3436dfdd6bd368e3eeef6f67d59e9#688511dff3e3436dfdd6bd368e3eeef6f67d59e9"
+source = "git+https://github.com/cafebedouin/sigma-rust?rev=9a590665c2f573026eb3c58be43665cd2bc15a84#9a590665c2f573026eb3c58be43665cd2bc15a84"
 dependencies = [
  "blake2",
  "sha2 0.10.9",

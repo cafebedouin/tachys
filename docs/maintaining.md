@@ -36,9 +36,18 @@ call this one. Written for one person.
 
 ## Dependencies
 
-- **sigma-rust** is pinned by revision in `crates/*/Cargo.toml` (the same revision everywhere). To move it: change
-  every occurrence, `cargo update`, run the tests and the four rig recipes, and read its changelog for anything
-  touching signing, box selection or the AVL verifier.
+- **sigma-rust** is pinned by revision in `crates/*/Cargo.toml` and `fuzz/Cargo.toml` (the same revision everywhere).
+  To move it: change every occurrence, let a build bring the two lock files along (`cargo check`, and
+  `cargo +nightly metadata` in `fuzz/`; not a bare `cargo update`, which moves everything), run the tests, the
+  four fuzz targets and the rig recipes, and read its changelog for anything touching signing, box selection or
+  the AVL verifier.
+  Since finding 78 the revision is on the maintainer's fork, cafebedouin/sigma-rust, branch `tachys-pin`:
+  ergoplatform/sigma-rust at 688511d and three commits, which bring two rules the reference node has had since
+  sigmastate 6.0.7 (a type nests at most eight deep; a collection of elements that take no bytes is refused). The
+  branch must stay, or a release can no longer be built from its source. Go back to ergoplatform/sigma-rust when
+  its `develop` has both rules: `crates/tachys-cli/tests/refused_shapes.rs` fails, or ends, on a revision that
+  lacks either (it goes by the errors' words, so one that has both rules in other words fails it too: read what
+  it prints).
 - **The vendored codec** (`vendor/arkadianet-codec/`) is a copy; its `NOTICE.md` records the upstream commit. It is
   not edited here. To take an upstream fix, copy the files again from a named commit and update the notice. It is
   no longer in the program: the wallet's own codec is `crates/tachys-net/src/wire.rs`, and the vendored one is what

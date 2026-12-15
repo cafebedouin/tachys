@@ -23,6 +23,9 @@ SHA-256 is
 
 (`apksigner verify --print-certs FILE.apk` shows it). A binary from anywhere else is someone else's build.
 
+The signing library (sigma-rust) is built from the maintainer's fork at a fixed revision: ergoplatform/sigma-rust
+and three commits it does not have yet (`docs/maintaining.md`, "Dependencies"; finding 78).
+
 Known and accepted, so not news: RUSTSEC-2026-0387 (`crypto-bigint`, through the signing library; what was checked
 is in `.cargo/audit.toml` and finding 48 of `docs/research/findings.md`), and the open items listed in
 `docs/roadmap.md` under "Before it should hold real funds".

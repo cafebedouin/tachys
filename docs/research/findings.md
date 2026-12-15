@@ -1807,3 +1807,72 @@ went from 1 to 2 at height 670,209 (an epoch's first block), and every first run
 **Tests.** `off_mainnet_the_first_block_of_an_epoch_may_rise_by_any_factor_but_fall_only_by_half`; the forged-chain and
 witness tests unchanged and green. **Run:** `cargo tests` (1031 passed) and clippy clean; a fresh first run on testnet
 links ("verdict: Agreed") where it stopped at 670,209 before.
+
+## 78. Two shapes of bytes the reference refuses and the signing library read: one of them ran it out of stack
+
+Before 0.0.3 was tagged the fuzz targets were run, as `docs/maintaining.md` asks. Three ran clean. The other,
+`signed_bytes`, stopped in its ten minutes on 3,401 bytes: one that picks the decoder, and 3,400 that read as the
+start of a transaction and then as one type inside another, thousands deep. sigma-rust's type reader calls itself once
+for each and had no limit on that, at the revision pinned (688511d) or on its `develop` branch today (2026-12-15). A
+stack that runs out ends the process, and since finding 64 the process is the app.
+
+- *What it took, at the old revision in a release build on x86_64.* A type inside a type costs about 845 bytes of
+  stack: a run of the collection code about 2,500 long overflows 2 MB, and one about 9,900 long overflows 8 MB. The
+  3,400 bytes found overflow 2 MB and on 8 MB end in an ordinary error of reading; a debug build overflows 8 MB on
+  them too.
+- *Where it could be reached.* Every byte string the wallet hands to those decoders: a signing request (`wallet
+  request --code`), a payment carried for another wallet (`serve --accept-parcels`, the outbox), a payee's address,
+  and the boxes and transactions a node or peer sends, as bytes or as JSON. A command's own thread has 8 MB
+  (`crates/tachys-c`; the program's main thread by Linux's default), so there it took some 9 to 10 KB. But `serve
+  --accept-parcels` reads a peer's payment on a worker thread of the runtime, which has 2 MB (finding 69 left it so):
+  the 3,400 bytes found, parsed on such a worker as an installed program runs it, overflowed it, and they fit in a
+  carried payment (16 KB). So a stranger could end a wallet that was carrying payments for others. That was run as the
+  parse on a worker, not through `serve` end to end. 0.0.1 and 0.0.2 pin the same revision, so have it (not run on
+  them); 0.0.3 is tagged with what follows. It ends the program; nothing here moves money.
+- *It was known elsewhere.* The reference stops at the ninth type read inside another since sigmastate 6.0.7
+  (`SigmaConstants.MaxTypeDepth` = 8; a code that stands for two collections counts once), which the node ships since
+  v6.0.8. mwaddip/sigma-rust, the fork mwaddip/ergo-node-rust builds on, has the same bound since 2026-11-07.
+  ergoplatform/sigma-rust does not have it on `develop`, and no issue or pull request there offered it. Its value and
+  sigma-proposition readers are bounded at the pinned revision (110 levels); the type reader was not. A second reading
+  of the library's source, by another run of the model that wrote this and told nothing of the finding, found this
+  reader too: its word, no person's.
+- *The second shape.* sigmastate 6.0.7 changed one more rule of reading (1020): a collection is refused when its
+  elements are of a type the reference calls zero-width (`Unit`, a collection of such, or a tuple of nothing else).
+  The library lacked that rule too: it read such a collection, and made room for every element it is said to hold. It
+  is reached from the same inputs.
+  A pull request to ergoplatform/sigma-rust has offered the rule since 2026-11-26 (1035, by a-shannon; open, not
+  reviewed); mwaddip/sigma-rust has it. The rest of what 6.0.7 changed, read as a list of files and their differences
+  and not line by line, is its build and its compiler. Releases of the reference before 6.0.7 were not gone through in
+  this way.
+- *Now* sigma-rust is taken from the maintainer's fork, cafebedouin/sigma-rust, at 9a59066 (branch `tachys-pin`): the
+  revision pinned before and three commits. Two are ours: one that counts a type's depth as the reference does and
+  refuses the ninth with `TypeDepthExceeded` before reading it, and an earlier one that makes seven of the library's
+  existing tests reach their limit without a type that deep. The third is pull request 1035's commit as its author
+  wrote it. The type commit adds seven tests. With the check removed six fail and the seventh ends the test program;
+  with it moved after the read, or with any one of its twelve nested reads left uncounted, at least one does. The
+  reference (sigmastate 6.0.7) was asked at each boundary the tests hold, for both rules, and answers as the library
+  now does; the 3,400 bytes themselves were not put to it. What the reference refuses at those boundaries the wallet
+  now refuses too: whether the chain holds a box with a type that deep or a collection of that kind was not looked
+  for, and such a box the wallet could no longer read. None of the three commits has been reviewed by sigma-rust's
+  maintainers.
+- *Left.* A tree read on its own, without the size flag, is kept by the library as unparsed on any error, these
+  included, where the reference refuses it (a payee's address is read so); that is the library's rule and was not
+  changed. The runtime's workers still have 2 MB: the deepest expression the library allows (110 levels) parsed on 256
+  KB in a release build, and needs more than 2 MB in a debug build.
+
+**Tests.** `a_transaction_whose_types_nest_thousands_deep_is_refused_on_a_small_stack` (the 3,400 bytes after the
+first, kept as `vectors/transaction-types-nested-deep.bin`, on 256 KB) and
+`a_collection_whose_elements_take_no_bytes_is_refused`: at the old revision the first ends the test program with a
+stack overflow and the second fails, the collection being read. In sigma-rust, seven tests of the type rule; the
+zero-width commit brings its own.
+**Run:** on the manifests and lock files as committed: `cargo tests` (1033 passed), clippy, the format check and
+`cargo audit` clean. sigma-rust's own workspace at 9a59066, all features: 1020 passed, clippy and format clean. The
+four fuzz targets for 600 s each: 1.7 million runs of `signed_bytes`, 43.2 million of box proofs, 11.5 million of peer
+messages, 2.6 million of headers, nothing written to `fuzz/artifacts/` (on the branch as first pushed, which differed
+from 9a59066 in a changelog line and two lines of test helpers and in no line of the library). The rig, one recipe at
+a time with nothing else running: light-wallet, light-overlay, offline-payee and store-forward pass; dishonest-payer
+is inconclusive in its second part, the nodes not reorganising, as in the runs of findings 61 and 72
+(`runs/2026-12-15-fuzz-and-rig-fork-pin.txt`). The parse on a runtime worker and the measurement of stack are in
+this finding only, not in a log.
+**Not run:** the app on a phone; the phone builds, 32-bit or 64-bit (ARM uses the stack differently, and was not
+measured before or after); `serve` itself with a peer sending the bytes; the chain, for boxes either rule refuses.

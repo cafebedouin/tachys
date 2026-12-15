@@ -54,7 +54,10 @@ Open, in the order they matter:
    against one above the agreed tip. A Babel offer is read as a sync reads, and only a proof at or below the
    agreed tip is used.
 7. **The scalar arithmetic the signing library uses** carries an advisory (RUSTSEC-2026-0387); what was checked
-   and what was not is in finding 48.
+   and what was not is in finding 48. The library itself is built from a fork that adds two of the reference
+   node's rules (finding 78): the commits are not yet in ergoplatform/sigma-rust, one of them is another author's
+   open pull request (1035) and has had no review there, and whether the chain holds a box either rule refuses
+   was not looked for. Other rules of the reference the library may lack were not surveyed past sigmastate 6.0.7.
 8. **Testnet has no difficulty floor to speak of** (its checkpoint's difficulty divided by 1024 is nothing), and
    its default quorum is two network groups. Linking to the checkpoint now holds it to the difficulty rule all the way.
 9. **The release checkpoint and seed list age.** The difficulty floor halves every thirty days from the checkpoint,
