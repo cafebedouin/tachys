@@ -22,8 +22,8 @@ android {
         targetSdk = 37
         // -PtachysIdSuffix=.test builds a copy that installs beside the real app, with its own wallets: for trying a build on a phone that is in use
         idSuffix?.let { applicationIdSuffix = it }
-        versionCode = 2
-        versionName = "0.0.2-spike"
+        versionCode = 3
+        versionName = "0.0.3-spike"
     }
     // The release key lives outside the repository. Name it in ~/.gradle/gradle.properties:
     //   tachysStoreFile=/path/to/tachys-release.jks   tachysStorePassword=…   tachysKeyAlias=tachys   tachysKeyPassword=…

@@ -1,6 +1,6 @@
 [package]
 name = "tachys"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 # File::lock (the payments log) is in the standard library from 1.89
 rust-version = "1.89"
