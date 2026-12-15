@@ -127,6 +127,12 @@ pub(crate) fn checkpoint_age_days() -> u64 {
 /// Past this a build should be replaced by one with a newer checkpoint (`docs/maintaining.md`).
 pub(crate) const CHECKPOINT_OLD_DAYS: u64 = 60;
 
+/// Does this network's difficulty rule limit one change to between half and one and a half times? Only mainnet's
+/// (EIP-37); testnet and private networks keep the earlier rule, which does not.
+pub(crate) fn step_limited() -> bool {
+    net().name == "mainnet"
+}
+
 pub(crate) fn chain_params() -> ChainParams {
     let mut p = ChainParams::mainnet();
     p.v2_activation_height = net().v2_activation_height;

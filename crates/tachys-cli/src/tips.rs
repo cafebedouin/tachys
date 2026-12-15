@@ -147,8 +147,14 @@ pub(crate) async fn tips(args: &[String]) -> crate::out::Ended {
                 // newest header is lighter than its ancestors. A peer whose headers follow none of each other (the
                 // reference node pushes tip, tip-16, tip-128 and tip-512) has its highest taken, as before.
                 let follows = |h: &&&Header| {
-                    good.iter()
-                        .any(|p| tachys_verify::tip::continues(p, h, chain_params().epoch_length))
+                    good.iter().any(|p| {
+                        tachys_verify::tip::continues_with(
+                            p,
+                            h,
+                            chain_params().epoch_length,
+                            crate::network::step_limited(),
+                        )
+                    })
                 };
                 let tip = good
                     .iter()
@@ -199,7 +205,7 @@ pub(crate) async fn tips(args: &[String]) -> crate::out::Ended {
         return Err(crate::out::Fail::said(1));
     }
     // Try the pushed tips heaviest first. A header's height is its maker's word; the difficulty it was mined at is not.
-    use tachys_verify::tip::{candidates, judge, TipView};
+    use tachys_verify::tip::{candidates, judge_with, TipView};
     let views: Vec<TipView> = pushed
         .iter()
         .map(|(addr, tip, _)| TipView {
@@ -304,7 +310,7 @@ pub(crate) async fn tips(args: &[String]) -> crate::out::Ended {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            match judge(
+            match judge_with(
                 &chain,
                 &views,
                 &older,
@@ -313,6 +319,7 @@ pub(crate) async fn tips(args: &[String]) -> crate::out::Ended {
                 chain_params().epoch_length,
                 now,
                 anchor.max_tip_age_ms,
+                crate::network::step_limited(),
             ) {
                 // Its newest headers are ahead of what a quorum has reached, so the agreed tip sits lower and more headers
                 // are wanted below it. Ask once more, if we got all we asked for last time.
@@ -648,7 +655,12 @@ async fn link_forward(
                     let Ok(h) = Header::scorex_parse_bytes(&b) else {
                         break;
                     };
-                    if !tachys_verify::tip::continues(&last, &h, epoch) {
+                    if !tachys_verify::tip::continues_with(
+                        &last,
+                        &h,
+                        epoch,
+                        crate::network::step_limited(),
+                    ) {
                         if out.is_empty() {
                             off_at_start = true;
                         }
@@ -679,7 +691,7 @@ async fn link_forward(
             off_at_start,
         ));
     }
-    if !tachys_verify::tip::continues(&last, to, epoch) {
+    if !tachys_verify::tip::continues_with(&last, to, epoch, crate::network::step_limited()) {
         return Err((
             "the headers fetched do not lead to the agreed chain".into(),
             vec![],

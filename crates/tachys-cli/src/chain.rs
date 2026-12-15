@@ -88,11 +88,12 @@ pub(crate) fn parent32(h: &Header) -> [u8; 32] {
 /// the chain's own difficulty, not merely above the floor.
 pub(crate) fn carries_on(tip: &Header, add: &[Header]) -> bool {
     let epoch = chain_params().epoch_length;
+    let limited = crate::network::step_limited();
     add.last()
-        .is_none_or(|first| tachys_verify::tip::continues(tip, first, epoch))
+        .is_none_or(|first| tachys_verify::tip::continues_with(tip, first, epoch, limited))
         && add
             .windows(2)
-            .all(|w| tachys_verify::tip::continues(&w[1], &w[0], epoch))
+            .all(|w| tachys_verify::tip::continues_with(&w[1], &w[0], epoch, limited))
 }
 
 pub(crate) fn header_ok(h: &Header, anchor: &Anchor, now: u64) -> Result<(), String> {

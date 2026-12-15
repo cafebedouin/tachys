@@ -108,6 +108,32 @@ pub fn judge(
     now_ms: u64,
     max_tip_age_ms: u64,
 ) -> Result<Agreement, Refusal> {
+    judge_with(
+        chain,
+        views,
+        older,
+        depth,
+        quorum,
+        epoch_length,
+        now_ms,
+        max_tip_age_ms,
+        true,
+    )
+}
+
+/// `judge`, for a network whose difficulty rule may not limit one change (`continues_with`).
+#[allow(clippy::too_many_arguments)]
+pub fn judge_with(
+    chain: &[Header],
+    views: &[TipView],
+    older: &[Header],
+    depth: usize,
+    quorum: usize,
+    epoch_length: u32,
+    now_ms: u64,
+    max_tip_age_ms: u64,
+    limited: bool,
+) -> Result<Agreement, Refusal> {
     if chain.is_empty() {
         return Err(Refusal::Short {
             have: 0,
@@ -133,7 +159,10 @@ pub fn judge(
             return Err(Refusal::NotLinked);
         }
     }
-    if !chain.windows(2).all(|w| steps(&w[1], &w[0], epoch_length)) {
+    if !chain
+        .windows(2)
+        .all(|w| steps(&w[1], &w[0], epoch_length, limited))
+    {
         return Err(Refusal::UnsteadyDifficulty);
     }
     // the newest header that enough groups have reached
@@ -214,14 +243,23 @@ pub fn rivals(
 /// A header appended to an agreed chain from a single source must pass this: otherwise that source
 /// could add a block mined at the floor, far below what the chain it extends was mined at.
 pub fn continues(parent: &Header, child: &Header, epoch_length: u32) -> bool {
+    continues_with(parent, child, epoch_length, true)
+}
+
+/// `continues`, for a network whose rule may or may not limit a rise. Only mainnet's (EIP-37, the node's
+/// `HeadersProcessor`: `isMainNet && height >= 844,673`) limits one change to at most one and a half times; the other
+/// networks keep the earlier rule, with no such limit, so there the first block of an epoch may rise by any factor
+/// (testnet went from 1 to 2 at height 670,209). A fall is held to half on every network: a cheaper chain is what a
+/// forger wants, and a rise only makes forging dearer. Off an epoch's first block the difficulty never changes.
+pub fn continues_with(parent: &Header, child: &Header, epoch_length: u32, limited: bool) -> bool {
     child.height == parent.height.wrapping_add(1)
         && child.parent_id == parent.id
-        && steps(parent, child, epoch_length)
+        && steps(parent, child, epoch_length, limited)
 }
 
 /// Is `child`'s difficulty one that may follow `parent`'s? The same; or, where `child` is the first block of an epoch,
 /// between half and one and a half times it.
-fn steps(parent: &Header, child: &Header, epoch_length: u32) -> bool {
+fn steps(parent: &Header, child: &Header, epoch_length: u32, limited: bool) -> bool {
     if child.n_bits == parent.n_bits {
         return true;
     }
@@ -231,7 +269,7 @@ fn steps(parent: &Header, child: &Header, epoch_length: u32) -> bool {
         .saturating_sub(1)
         .is_multiple_of(epoch_length.max(1))
         && half_or_more(&c, &p)
-        && c.clone() * 2 <= p * 3
+        && (!limited || c.clone() * 2 <= p * 3)
 }
 
 /// Is `child` at least half of `parent`, as a header can state it? A header carries its difficulty in a compact form
