@@ -17,9 +17,9 @@ exclude = ["fuzz"]
 [workspace.package]
 version    = "0.7.0"
 edition    = "2021"
-# upstream says 1.99.0 for its whole node; these three crates build and pass their tests on the 1.98.1 that CI pins.
-# They are in the tests only: the wallet itself builds with 1.89 (`rust-version` in each tachys crate).
-rust-version = "1.98"
+# as upstream says for its whole node; CI tries these three crates on 1.101.0 (.github/workflows/ci.yml). They are in
+# the tests only: the wallet itself builds with 1.89 (`rust-version` in each tachys crate).
+rust-version = "1.99.0"
 license    = "MIT OR Apache-2.0" # inherited by the vendored codec crates only; the tachys crates are CC0-1.0
 repository = "https://github.com/arkadianet/ergo"
 

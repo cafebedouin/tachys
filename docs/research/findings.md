@@ -1928,8 +1928,9 @@ sources alone and unchanged: two manifests name integration tests that are not c
 taken out of each, and the unit tests read a page of upstream's documentation, one file of its `tests/` and 37 of
 its test vectors (2.5 MB), which are copied (`NOTICE.md` there has the account). The copy wants a newer Rust than
 the wallet (its `redb` wants 1.90, and upstream says 1.99.0 for the node; it builds and passes here on 1.98.1), so
-CI's oldest-Rust job checks the program and the libraries on 1.89 and no longer their tests. Its serializer's
-tests are built at upstream's optimisation level, without which they overflow an 8 MB stack.
+CI's oldest-Rust job checks the program and the libraries on 1.89 and no longer their tests. (CI and the release
+build have since moved from 1.98.1 to 1.101.0, and the workspace says 1.99.0 for the copy, as upstream does.) Its
+serializer's tests are built at upstream's optimisation level, without which they overflow an 8 MB stack.
 
 **Tests.** `a_session_id_and_a_number_are_written_and_read_as_the_reference_node_does` (since finding 80,
 `what_the_reference_node_writes_and_reads_is_written_and_read_so`), whose bytes are worked by

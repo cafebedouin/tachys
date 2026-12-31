@@ -20,8 +20,8 @@ Copied beside the crates, unchanged, because the crates' unit tests read them: `
 `cargo test --workspace` passes; a unit test that would pass over a file it does not find was not looked for.
 
 The crates take their version, edition, lints, the Rust they ask for and their dependencies' versions from the
-workspace they are in, which here is this repository's `Cargo.toml` and not upstream's: upstream asks for Rust
-1.99.0, and the copy is built and tested here on 1.98.1. Its serializer's tests are built at upstream's own
+workspace they are in, which here is this repository's `Cargo.toml` and not upstream's: both ask for Rust
+1.99.0, and the copy is built and tested here on 1.101.0. Its serializer's tests are built at upstream's own
 optimisation level (`[profile.test]` there, `[profile.test.package.*]` here).
 
 They were here so the proof of concept could speak the Ergo peer protocol from day one. Since 2026-11-25 the
