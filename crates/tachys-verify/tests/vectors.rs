@@ -200,3 +200,55 @@ fn a_proof_whose_tip_has_a_table_index_of_0_is_refused_for_its_work_not_a_panic(
         .iter()
         .any(|f| f.1 == format!("height {}", p.suffix_tail.last().unwrap().height)));
 }
+
+/// Interlinks are packed as the node packs them (`packInterlinks`: each different id once, at the place it is first
+/// met, with how often it is in the whole vector, and that many places are then passed over), and in one pass
+/// (finding 80).
+#[test]
+fn interlinks_are_packed_as_the_node_packs_them() {
+    let id = |n: u32| {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        BlockId(Digest32::from(b))
+    };
+    // the node's way, written out as it is
+    let as_the_node = |links: &[BlockId]| {
+        let (mut out, mut i) = (vec![], 0);
+        while i < links.len() {
+            let qty = links.iter().filter(|l| **l == links[i]).count();
+            let bytes: Vec<u8> = links[i].0.into();
+            out.push((
+                [ergo_nipopow::INTERLINK_VECTOR_PREFIX, i as u8],
+                std::iter::once(qty as u8).chain(bytes).collect::<Vec<u8>>(),
+            ));
+            i += qty;
+        }
+        out
+    };
+    // a real header's, and vectors with ids repeated side by side and apart, as a made-up one may have them
+    let p = real();
+    let mut vectors = vec![p.suffix_head.interlinks.clone(), vec![]];
+    let mut seed = 0x9E37_79B9u32;
+    for _ in 0..200 {
+        let n = (seed % 40) as usize;
+        vectors.push(
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    id((seed >> 16) % 7)
+                })
+                .collect(),
+        );
+    }
+    for links in &vectors {
+        assert_eq!(
+            pack_interlinks(links),
+            as_the_node(links),
+            "{} links",
+            links.len()
+        );
+    }
+    // many different ids: one field each
+    let many: Vec<BlockId> = (0..20_000).map(id).collect();
+    assert_eq!(pack_interlinks(&many).len(), 20_000);
+}

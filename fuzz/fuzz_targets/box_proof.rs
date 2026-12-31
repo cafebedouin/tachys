@@ -1,6 +1,6 @@
 //! A box proof, as a node or a peer hands one over: walked and verified by the wallet's own reader with no
-//! `catch_unwind` (`tachys::fuzzing::box_proof`). A panic here is a bound the walk missed, and on a phone, where a
-//! panic aborts, it would end the core. Whatever is read must also be what the honest proof says: a proof cannot be
+//! `catch_unwind` (`tachys::fuzzing::box_proof`). A panic here is a bound the walk missed: in the program it is
+//! caught and the proof refused, and it should never be reached. Whatever is read must also be what the honest proof says: a proof cannot be
 //! bent into showing another box.
 #![no_main]
 use libfuzzer_sys::fuzz_target;

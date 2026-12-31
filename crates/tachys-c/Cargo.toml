@@ -23,3 +23,7 @@ zeroize = "1"
 
 [dev-dependencies]
 serde_json = "1"
+
+# Empty on purpose: the workspace's lints forbid `unsafe`, and this crate is the one place that needs it (the C
+# interface and the JNI entry). A newer cargo warns of a crate that says nothing either way.
+[lints]

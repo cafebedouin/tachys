@@ -147,7 +147,7 @@ pub(super) fn cmd_request(c: &Ctx, o: Open) -> Ended {
         if my_trees.contains(&o.ergo_tree) {
             add(&mut get, *o.value.as_u64(), o.tokens.as_ref());
         } else if tree_hex == fee_tree {
-            fee += *o.value.as_u64();
+            fee = fee.saturating_add(*o.value.as_u64());
         } else {
             add(&mut to_others, *o.value.as_u64(), o.tokens.as_ref());
             let a = Address::recreate_from_ergo_tree(&o.ergo_tree)

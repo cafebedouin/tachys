@@ -107,7 +107,7 @@ see below.
 **`nodes`** — `nodes`: `url`, `height`, `ms`, `well_known`, `used`. **`version`** — `version`, `checkpoint_height`,
 `checkpoint_age_days`, `network`. **`token`** — `id`, `name`, `decimals`, `reported_by`.
 **`outbox`** — `sent`, `waiting`, `dropped` (or `submitted`, `refused`, `unchecked` over the peer protocol: `unchecked` are
-kept because the proof could not settle them); `void`: `{boxes, reason}` per payment held for this wallet whose signatures failed (it is put aside in `given-up/`, never deleted; see `void` above). **`handoff`** — `acknowledged`.
+kept because the proof could not settle them); `void`: `{boxes, reason}` per payment held for this wallet that can never confirm, a coin it reads or spends being gone (it is put aside in `given-up/`, never deleted; see `void` above). A payment whose signatures did not pass the wallet's own check is counted in `refused` and put aside too, and is not called void: the check is the signing library's, which does not run all a node does (finding 80). **`handoff`** — `acknowledged`.
 **`qr`** — `rows`. **`sync`, `check`** — `proofs_verdict` (`agreed` or `not_trusted`), `tip`, `refusals`.
 **`included --tx TXID`** — proves a transaction is in the agreed chain: `included`, `height`, `confirmations`,
 `agreed_height`. Exit 1 with `included: false` means it could not be shown, not that it is absent.

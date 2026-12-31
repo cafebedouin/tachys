@@ -329,6 +329,9 @@ impl Agent {
     /// says what the box holds and whether this is the first time this wallet has seen it: a receipt shown twice, or
     /// a small box shown for a large invoice, is told apart by those and not by the wording of a reason.
     fn receipt(&self, receipt: &str) -> Receipt {
+        // a box is known by its bytes: an id in capitals is the same box, and is looked for under the one spelling
+        let one_spelling = crate::wallet::as_box_id(receipt).unwrap_or_else(|| receipt.to_string());
+        let receipt = one_spelling.as_str();
         // `--pools`: if a node holds, in its pool, the payment that makes this box, the wallet takes and holds it
         // (`wallet::pending_payment`, taken only if it is that payment). From then on its coins are proven with the box
         // each time: unspent, it is on its way (`pending: true`); one gone, it is void. Without it a box id alone could
@@ -1186,6 +1189,83 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&parcel).unwrap()).unwrap();
         (payer, coin_bytes, p, payee)
     }
+    /// A box is known by its 32 bytes, and an id is those bytes in hex, in either case. The id of a box the wallet
+    /// already held, handed over again in capitals, was kept as a second box: counted twice in the balance, and told
+    /// as a payment not seen before (finding 80).
+    #[test]
+    fn a_receipt_in_capitals_is_the_same_box_and_not_a_new_payment() {
+        let st = dir("capitals");
+        let cp = crate::network::checkpoint_header();
+        let me = ergotree_ir::chain::address::Address::P2Pk(
+            ergo_lib::wallet::ext_secret_key::ExtSecretKey::derive_master(
+                ergo_lib::wallet::mnemonic::Mnemonic::to_seed(PHRASE, ""),
+            )
+            .unwrap()
+            .derive(std::str::FromStr::from_str("m/44'/429'/0'/0/0").unwrap())
+            .unwrap()
+            .public_image(),
+        );
+        let coin = ergotree_ir::chain::ergo_box::ErgoBox::from_box_candidate(
+            &ergo_lib::chain::ergo_box::box_builder::ErgoBoxCandidateBuilder::new(
+                ergotree_ir::chain::ergo_box::box_value::BoxValue::try_from(10_000_000_000u64)
+                    .unwrap(),
+                me.script().unwrap(),
+                cp.height - 100,
+            )
+            .build()
+            .unwrap(),
+            ergotree_ir::chain::tx_id::TxId::zero(),
+            0,
+        )
+        .unwrap();
+        let coin_bytes = coin.sigma_serialize_bytes().unwrap();
+        // a wallet that tracks nothing yet, and a node whose state holds the one coin, which pays it
+        let a = ergotree_ir::chain::address::AddressEncoder::new(
+            ergotree_ir::chain::address::NetworkPrefix::Mainnet,
+        )
+        .address_to_str(&me);
+        std::fs::write(
+            format!("{st}/wallet.json"),
+            serde_json::json!({ "name": "payee", "address": a, "address_list": [a], "birthday": 0, "mnemonic": PHRASE, "boxes": {} }).to_string(),
+        )
+        .unwrap();
+        let (url, root) = node(
+            vec![coin_bytes],
+            ("00".repeat(32), r#"{"outputs":[]}"#.to_string()),
+        );
+        chain_over(&st, &root);
+        let id = String::from(coin.box_id());
+        let capitals = id.to_ascii_uppercase();
+        assert_ne!(id, capitals, "an id with a letter in it");
+
+        let first = receipt_of(&st, &url, &id);
+        assert!(first.accepted && first.first_seen, "{}", first.why);
+        // the same box, its id in capitals: accepted, as the same payment, and held once
+        let again = receipt_of(&st, &url, &capitals);
+        assert!(again.accepted, "{}", again.why);
+        assert!(!again.first_seen, "a box shown before is not a new payment");
+        assert_eq!(again.nanoerg, Some(10_000_000_000));
+        // and by the owner's command, which the receipt goes through
+        call(&[
+            "wallet", "receive", "--state", &st, "--node", &url, "--ids", &capitals,
+        ]);
+        let w = wallet_json(&st);
+        let held: Vec<&String> = w["boxes"].as_object().unwrap().keys().collect();
+        assert_eq!(held, [&id], "one box, under the one spelling");
+
+        // a wallet file from before this finding that holds the box under both spellings keeps it once
+        let mut w = wallet_json(&st);
+        w["boxes"][&capitals] = w["boxes"][&id].clone();
+        std::fs::write(format!("{st}/wallet.json"), w.to_string()).unwrap();
+        call(&[
+            "wallet", "receive", "--state", &st, "--node", &url, "--ids", &id,
+        ]);
+        let w = wallet_json(&st);
+        let held: Vec<&String> = w["boxes"].as_object().unwrap().keys().collect();
+        assert_eq!(held, [&id]);
+        let _ = std::fs::remove_dir_all(st);
+    }
+
     fn wallet_json(st: &str) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(format!("{st}/wallet.json")).unwrap())
             .unwrap()

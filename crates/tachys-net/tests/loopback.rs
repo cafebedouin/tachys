@@ -283,6 +283,56 @@ async fn a_peer_that_is_not_there_or_does_not_shake_hands_is_an_error_not_a_hang
     assert!(t.elapsed() < Duration::from_secs(10));
 }
 
+/// A peer asked for a header may answer, for the very id asked, with anything up to a whole message (8 MB). What is
+/// not of a header's size is not a header and is not kept: what a peer can make the wallet hold is counted in headers
+/// and not in messages. And a message that cannot be read, or one of no modifiers (which the reference node sends
+/// for a modifier too large to send), ends the walk or is passed over with the headers that came before it kept: until
+/// finding 80 they were thrown away with the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_too_large_for_a_header_is_not_kept_and_a_bad_message_loses_nothing() {
+    let answer = |len: usize| {
+        ergo_p2p::message::serialize_modifiers(&ergo_p2p::types::ModifiersData {
+            type_id: HEADER_TYPE,
+            modifiers: vec![(id(8), vec![7u8; len])],
+        })
+        .unwrap()
+    };
+    for (len, kept) in [(999, 1), (1000, 0), (100_000, 0)] {
+        let sent = answer(len);
+        let addr = peer(|mut c| async move {
+            let _ = c.read_message().await;
+            let _ = c.send(33, sent).await;
+            tokio::time::sleep(SHORT).await;
+        })
+        .await;
+        let (got, _) = fetch_chain_back(&addr, id(8), 2, Duration::from_millis(500), parent)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), kept, "an answer of {len} bytes");
+    }
+    let one = ergo_p2p::message::serialize_modifiers(&ergo_p2p::types::ModifiersData {
+        type_id: HEADER_TYPE,
+        modifiers: vec![header(8)],
+    })
+    .unwrap();
+    // a header, then a message that says five modifiers and holds none; then the same with a message of none
+    for bad in [vec![HEADER_TYPE, 5, 1, 2], vec![HEADER_TYPE, 0]] {
+        let good = one.clone();
+        let addr = peer(|mut c| async move {
+            let _ = c.read_message().await;
+            let _ = c.send(33, good).await;
+            let _ = c.read_message().await;
+            let _ = c.send(33, bad).await;
+            tokio::time::sleep(SHORT).await;
+        })
+        .await;
+        let (got, _) = fetch_chain_back(&addr, id(8), 3, Duration::from_millis(500), parent)
+            .await
+            .expect("what came is handed back, not an error");
+        assert_eq!(got, vec![header(8).1]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn frames_that_are_not_what_was_asked_for_are_refused() {
     // another network's frames after a good handshake

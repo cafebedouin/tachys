@@ -75,9 +75,13 @@ pub(crate) async fn serve(args: &[String]) -> crate::out::Ended {
             if std::path::Path::new(&path).exists() {
                 return <[u8; 32]>::try_from(unhex(&id)?).ok();
             }
-            std::fs::write(
+            // whole or not at all, and for the owner alone: written in place, a crash or a full disk left half a
+            // file under the payment's name, which nothing afterwards could read or would replace (finding 80)
+            crate::util::write_whole(
                 &path,
-                serde_json::json!({ "tx_id": id, "tx_bytes": hex(&bytes) }).to_string(),
+                serde_json::json!({ "tx_id": id, "tx_bytes": hex(&bytes) })
+                    .to_string()
+                    .as_bytes(),
             )
             .ok()?;
             <[u8; 32]>::try_from(unhex(&id)?).ok()

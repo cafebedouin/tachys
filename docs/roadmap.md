@@ -125,11 +125,15 @@ Ideas for this, none started (2026-11-24):
 
 ## Smaller things
 
-- The codec against the reference node (v6.0.8 jar, 2026-11-24). Two differences, both inherited from the vendored
-  codec it was held to. The largest frame taken is 8,194,304 bytes where the node's `MaxMessageSize` is 16,388,608:
-  that is the largest `Modifiers` message a node writes, so nothing the wallet asks for is cut off, but it is a
-  choice and not the node's limit. And a mode feature cut short is read with defaults (as a node that keeps every
-  block) where the node drops the feature and keeps the rest of the handshake.
+- The codec against the reference node. It was read against the node's source (v6.0.10) field by field in findings
+  79 and 80, and follows it but where it says otherwise here. The largest frame taken is 8,194,304 bytes where the
+  node's `MaxMessageSize` is 16,388,608: that is the largest `Modifiers` message a node writes, so nothing the
+  wallet asks for is cut off, but it is a choice and not the node's limit. A REST address is kept only if it reads
+  as `scheme://…`, where the node keeps what its own URL reader takes. A feature the node would drop is kept, as
+  it came. A header in a sync message is taken as bytes under 1000 and judged by whoever asked, where the node reads
+  it as a header at once. And what the codec writes is held to what a node can read: it writes no message of no
+  modifiers and none past a limit, where the node's writer would. Not compared: a handshake's two names (the node
+  reads them in its platform's character set), and what the node does with two modifiers of one id in a message.
 - A peer that pushes a header heavier than its parent allows is no longer refused as a whole: that header is not
   taken as its tip and the chain under it is judged instead. A warning when a peer pushes such a header would keep the
   signal.
@@ -142,10 +146,13 @@ Ideas for this, none started (2026-11-24):
 - The peer protocol's codec is the wallet's own (finding 72), held by tests to the vendored one, which is no longer
   in the program; four rig recipes pass on it. The app has synced and paid with it on a phone (a Note 2,
   mainnet). Still to do: its messages that only the rig uses (box proofs, a carried payment) are written by
-  hand in `lib.rs` with the codec's reader and have no second implementation to be held to; the handshake's
-  decoder is as lenient as the vendored one's, which was not compared with the reference node's; and the vendored
-  crates could leave the repository once the tests that use them to stand in for a node have a stand-in of their
-  own. (Four of the vendored tests go by the clock; `cargo tests` and CI leave them out.)
+  hand in `lib.rs` with the codec's reader and have no second implementation to be held to; and the vendored
+  crates could leave the repository. Findings 79 and 80 are the case for it: the copy is another node's and not
+  the reference's, it had the session id wrong when the wallet's codec was held to it, and each place the two are
+  now known to differ is an exception written into the tests. What would take its place is bytes recorded from a
+  reference node for each message (one test has such bytes now, worked by hand from the source), and a stand-in
+  of the wallet's own for the tests that use the copy as a node. (Four of the vendored tests go by the clock;
+  `cargo tests` and CI leave them out.)
 - The in-process binding with a key. The app now runs the core in its own process (`crates/tachys-c`, finding 64);
   on the Note 2 that has synced, drawn a QR code beside a sync and renamed a wallet, all with a read-only wallet.
   A seed has been sealed and opened this way with a wallet's own password, and a payment made each way on mainnet

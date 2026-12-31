@@ -1966,6 +1966,7 @@ name = "tachys-net"
 version = "0.0.3"
 dependencies = [
  "blake2",
+ "getrandom 0.2.17",
  "tokio",
 ]
 

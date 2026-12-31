@@ -16,3 +16,7 @@ num-traits = "0.2"
 
 [dev-dependencies]
 serde_json = "1"
+
+# The workspace's lints (the root Cargo.toml): no `unsafe` in this crate, as there is none.
+[lints]
+workspace = true

@@ -55,8 +55,9 @@ call this one. Written for one person.
   codec is `crates/tachys-net/src/wire.rs`, and the vendored one is what the tests hold it to. A change to `wire.rs`
   that those tests refuse is a change to what peers are sent or what is taken from them: it wants a reason from the
   reference node, not from here. The same holds the other way: when a newer copy and `wire.rs` disagree, the
-  reference node's source says which is right (finding 79 went so, and found the copy stricter than the reference
-  in two places). Its tests want a newer Rust than the wallet does (`Cargo.toml`), so CI's oldest-Rust job checks
+  reference node's source says which is right (findings 79 and 80 went so, and found the copy other than the
+  reference in ten places, each now an exception named in `tests/wire.rs`). Its tests want a newer Rust than the
+  wallet does (`Cargo.toml`), so CI's oldest-Rust job checks
   the program and the libraries without their tests.
 - **`Cargo.lock` is tracked** and CI builds with `--locked`.
 - **The Android side** pins its plugin, Kotlin and Compose versions in `android/build.gradle.kts` and
@@ -106,7 +107,7 @@ What changed is the findings added to `docs/research/findings.md` since the last
 
 1. Refresh the checkpoint (`./refresh-anchors.sh`, which fetches, compares its sources (each network's well-known nodes, and its
    explorer for the id; two that agree are needed) and writes the two files, and commits nothing; `--check` writes
-   nothing, and `mainnet` or `testnet` does one network: read what it says and `git diff anchors/`; the rules are above), set the version (`crates/*/Cargo.toml`, the three alike, then any `cargo` command
+   nothing, and `mainnet` or `testnet` does one network: read what it says and `git diff anchors/`; the rules are above), set the version (`crates/*/Cargo.toml`, the four alike, then any `cargo` command
    to bring `Cargo.lock` along; `versionCode` and `versionName` in `android/app/build.gradle.kts`), commit, push,
    and wait for CI.
 2. Tag that commit `vX.Y.Z` and push the tag. `.github/workflows/release.yml` then runs the wallet's tests, builds

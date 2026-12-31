@@ -43,6 +43,11 @@ bs58 = { version = "0.5", features = ["check"] }
 ergo-p2p = { path = "../../vendor/arkadianet-codec/ergo-p2p" }
 ergo-primitives = { path = "../../vendor/arkadianet-codec/ergo-primitives" }
 
-# `fuzzing` is the cfg `cargo fuzz` builds with (src/lib.rs, `fuzzing`); it is not a feature of this crate
+# A table of its own, and so not the workspace's: the same two lints as there, and `fuzzing`, the cfg `cargo fuzz`
+# builds with (src/lib.rs, `fuzzing`), which is not a feature of this crate
 [lints.rust]
+unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[lints.clippy]
+dbg_macro = "warn"

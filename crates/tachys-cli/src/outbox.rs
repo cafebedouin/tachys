@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::chain::{agreed_height, load_chain};
-use crate::proofs::{check_parcel, prove, RestCost};
+use crate::proofs::{check_parcel, prove, Against, RestCost};
 use crate::util::{arg, hex, http, one_line, unhex};
 
 /// tachys handoff --peer ADDR --parcel FILE
@@ -262,8 +262,25 @@ pub(crate) async fn outbox(args: &[String]) -> crate::out::Ended {
         // A node penalises a peer that delivers an invalid transaction, so check before submitting:
         // every input must be proven unspent and every spending proof must verify.
         match check_parcel(&peer, &mut chain, agreed_height(&state), &tx) {
+            // its coins are there and it did not pass the check here: refused, so not sent (a node penalises a peer that
+            // delivers an invalid transaction), and set aside, never deleted or called dead on that alone. Until
+            // finding 80 a carrier deleted it, and a wallet it was held for was told its boxes would never come.
+            Err((why, _, Against::NotChecked)) => {
+                let moved = set_aside(&state, &f, &hex(&id));
+                say!(
+                    "  {} REFUSED before submission: {why}; {}",
+                    hex(&id),
+                    if moved {
+                        "set aside in given-up/, not sent"
+                    } else {
+                        "kept, not sent"
+                    }
+                );
+                refused += 1;
+                continue;
+            }
             // a payment held for this wallet with a coin missing: kept; the wallet's sync judges it (it knows which coins it saw)
-            Err((why, true, false, Some(_))) if promised(&state, &tx) => {
+            Err((why, true, Against::CoinGone(Some(_)))) if promised(&state, &tx) => {
                 say!(
                     "  {} could not be checked: {why}; kept, for this wallet's own sync to judge",
                     hex(&id)
@@ -271,7 +288,7 @@ pub(crate) async fn outbox(args: &[String]) -> crate::out::Ended {
                 unchecked += 1;
                 continue;
             }
-            Err((why, true, on_chain, _)) => {
+            Err((why, true, against)) => {
                 // a payment held for this wallet may be its only copy: put aside, never deleted
                 if promised(&state, &tx) {
                     let _ = set_aside(&state, &f, &hex(&id));
@@ -284,12 +301,12 @@ pub(crate) async fn outbox(args: &[String]) -> crate::out::Ended {
                     let _ = std::fs::remove_file(&f);
                 }
                 refused += 1;
-                if !on_chain {
+                if !matches!(against, Against::OnChain) {
                     void_promised(&state, &tx, &why);
                 }
                 continue;
             }
-            Err((why, false, _, _)) => {
+            Err((why, false, _)) => {
                 say!("  {} could not be checked: {why}; kept", hex(&id));
                 unchecked += 1;
                 continue;

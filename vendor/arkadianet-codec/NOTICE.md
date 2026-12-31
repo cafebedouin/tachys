@@ -28,7 +28,8 @@ They were here so the proof of concept could speak the Ergo peer protocol from d
 wallet speaks it through a codec of its own (`crates/tachys-net/src/wire.rs`), and nothing here is in the
 program or in the phone's library: these crates are built for the tests only, which hold the wallet's codec to
 this one, byte for byte and both ways (`crates/tachys-net/tests/wire.rs`, the `peer_message` fuzz target), and
-use it to stand in for a node. Where this codec is knowingly stricter than the reference node, those tests say so.
+use it to stand in for a node. Where this codec is known to read otherwise than the reference node, those tests
+say so and hold the wallet's to the reference.
 
 Before 2026-12-31 the copy was of commit 7670c3be8a5ed57d6c50ee84f9477b026cdcc581 (2026-09-07); what moving it
-showed is finding 79 (`docs/research/findings.md`).
+showed is findings 79 and 80 (`docs/research/findings.md`).

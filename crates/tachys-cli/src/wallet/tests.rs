@@ -504,6 +504,105 @@ fn a_payment_after_one_given_up_spends_one_of_its_coins() {
 }
 
 #[test]
+fn a_box_id_has_one_spelling_however_it_was_given() {
+    let id = "ab".repeat(32);
+    assert_eq!(as_box_id(&id), Some(id.clone()));
+    assert_eq!(as_box_id(&"AB".repeat(32)), Some(id.clone()));
+    assert_eq!(as_box_id(&"aB".repeat(32)), Some(id.clone()));
+    // not an id: too short, too long, not hex
+    for not in ["", &"ab".repeat(31), &"ab".repeat(33), &"zz".repeat(32)] {
+        assert_eq!(as_box_id(not), None, "{not:?}");
+    }
+    // a list as a node or a payer may give it: each box once, in the order they came, and what is not an id left
+    // for the proof to refuse by name
+    let other = "01".repeat(32);
+    let mut ids = vec![
+        "AB".repeat(32),
+        other.clone(),
+        id.clone(),
+        "not an id".to_string(),
+        "aB".repeat(32),
+        other.to_uppercase(),
+    ];
+    one_spelling(&mut ids);
+    assert_eq!(ids, [id, other, "not an id".to_string()]);
+}
+
+#[test]
+fn a_payment_after_two_given_up_spends_a_coin_of_each() {
+    let st = state("released-two");
+    let (me, payee) = (address(0), text(&address(1)));
+    let path = format!("{st}/wallet.json");
+    let mut w = crate::walletfile::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let first = w.boxes.keys().next().unwrap().clone();
+    // as new as the wallet's first box: a box made long ago is spent by every payment anyway, to renew it
+    let new = ErgoBox::sigma_parse_bytes(&crate::util::unhex(&w.boxes[&first].bytes).unwrap())
+        .unwrap()
+        .creation_height;
+    let made = |erg: u64, i: u16, height: u32| {
+        ErgoBox::from_box_candidate(
+            &ErgoBoxCandidateBuilder::new(
+                BoxValue::try_from(erg * ERG).unwrap(),
+                me.script().unwrap(),
+                height,
+            )
+            .build()
+            .unwrap(),
+            TxId::zero(),
+            i,
+        )
+        .unwrap()
+    };
+    // a large box that box selection takes alone (the greatest id goes first), and a small one below it
+    let big = (1u16..)
+        .map(|i| made(50, i, 1))
+        .find(|b| String::from(b.box_id()) > first)
+        .unwrap();
+    let second = (1u16..)
+        .map(|i| made(5, i, new))
+        .find(|b| String::from(b.box_id()) < String::from(big.box_id()))
+        .unwrap();
+    for b in [&big, &second] {
+        w.boxes.insert(
+            String::from(b.box_id()),
+            TrackedBox {
+                value: *b.value.as_u64(),
+                confirmed_at: Some(1),
+                bytes: hex(&b.sigma_serialize_bytes().unwrap()),
+                ..Default::default()
+            },
+        );
+    }
+    // two earlier payments, each of one coin, each never included and given up: both are still out there and valid
+    for (tx, coin) in [("aa", first.clone()), ("bb", String::from(second.box_id()))] {
+        w.done.push(Done {
+            tx: tx.repeat(32),
+            inputs: vec![coin],
+            result: "not included".into(),
+            ..Default::default()
+        });
+    }
+    std::fs::write(&path, crate::walletfile::text(&w).unwrap()).unwrap();
+    run(&st, &["send", "--to", &payee, "--nanoerg", "1000000000"]).unwrap();
+    let tx = signed(&st).unwrap();
+    let ins: Vec<String> = tx.inputs.iter().map(|i| String::from(i.box_id)).collect();
+    // a coin of each: with a coin of one only (as it was until finding 80), the other could still confirm beside this
+    assert!(
+        ins.contains(&first) && ins.contains(&String::from(second.box_id())),
+        "a coin of each payment given up is spent: {ins:?}"
+    );
+    // and nothing is lost by it: what went in comes back, less the payment and the fee
+    let back: u64 = tx
+        .outputs
+        .iter()
+        .filter(|o| o.ergo_tree == me.script().unwrap())
+        .map(|o| *o.value.as_u64())
+        .sum();
+    assert_eq!(back, 65 * ERG - ERG - FEE);
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+#[test]
 fn a_box_only_one_node_has_shown_is_not_spent() {
     let st = state("seen");
     let path = format!("{st}/wallet.json");

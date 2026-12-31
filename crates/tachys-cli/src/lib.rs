@@ -66,6 +66,13 @@ pub fn cli() -> i32 {
     run(&std::env::args().collect::<Vec<_>>(), false, None).0
 }
 
+/// The stack of each thread a call's runtime starts: what a command's own thread has (the main thread of a Linux or
+/// Android process, and the thread `tachys-c` makes for a call). A runtime's own default is 2 MB, and bytes a peer
+/// sends are read on these threads (`serve --accept-parcels`): the deepest nesting the signing library reads, boxes
+/// held as constants inside boxes, takes between a half and one megabyte of stack in a release build on x86_64 and
+/// between two and four in a debug build (finding 80).
+pub const WORKER_STACK: usize = 8 << 20;
+
 /// One call: how it ended and, if it was captured, what it wrote.
 fn run(args: &[String], capture: bool, input: Option<Vec<String>>) -> (i32, String, String) {
     let own = own::Own::new();
@@ -76,6 +83,7 @@ fn run(args: &[String], capture: bool, input: Option<Vec<String>>) -> (i32, Stri
         let theirs = own.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            .thread_stack_size(WORKER_STACK)
             .on_thread_start(move || own::join(&theirs))
             .build()
             .map_err(|e| out::Fail::new(1, format!("runtime: {e}")))?;
