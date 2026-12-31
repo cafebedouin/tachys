@@ -48,11 +48,16 @@ call this one. Written for one person.
   its `develop` has both rules: `crates/tachys-cli/tests/refused_shapes.rs` fails, or ends, on a revision that
   lacks either (it goes by the errors' words, so one that has both rules in other words fails it too: read what
   it prints).
-- **The vendored codec** (`vendor/arkadianet-codec/`) is a copy; its `NOTICE.md` records the upstream commit. It is
-  not edited here. To take an upstream fix, copy the files again from a named commit and update the notice. It is
-  no longer in the program: the wallet's own codec is `crates/tachys-net/src/wire.rs`, and the vendored one is what
-  the tests hold it to. A change to `wire.rs` that those tests refuse is a change to what peers are sent or what is
-  taken from them: it wants a reason from the reference node, not from here.
+- **The vendored codec** (`vendor/arkadianet-codec/`) is a copy; its `NOTICE.md` records the upstream commit, what
+  is left out and the one change made to two manifests. Its sources are not edited here. To take an upstream fix,
+  copy the files again from a named commit and update the notice: each crate but its `tests/`, then whatever its
+  unit tests read from outside the crate (they say so by failing). It is no longer in the program: the wallet's own
+  codec is `crates/tachys-net/src/wire.rs`, and the vendored one is what the tests hold it to. A change to `wire.rs`
+  that those tests refuse is a change to what peers are sent or what is taken from them: it wants a reason from the
+  reference node, not from here. The same holds the other way: when a newer copy and `wire.rs` disagree, the
+  reference node's source says which is right (finding 79 went so, and found the copy stricter than the reference
+  in two places). Its tests want a newer Rust than the wallet does (`Cargo.toml`), so CI's oldest-Rust job checks
+  the program and the libraries without their tests.
 - **`Cargo.lock` is tracked** and CI builds with `--locked`.
 - **The Android side** pins its plugin, Kotlin and Compose versions in `android/build.gradle.kts` and
   `android/app/build.gradle.kts`. After moving any, build and try the app on the oldest and the newest phone to

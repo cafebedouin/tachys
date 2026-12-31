@@ -9,16 +9,20 @@
 //! Persisted state:
 //! - **Peers**: addresses we've handshaked OR routable addresses learnt
 //!   via gossip. Handshaked records carry `agent_name` / `version`.
-//! - **Bans**: per-IP TTL'd bans. Expired entries are deleted on load.
+//! - **Bans**: operator per-IP TTL'd bans. Expired and legacy automatic entries
+//!   are deleted on load.
 //!
 //! Diverges from Scala: Scala persists peers in LevelDB at `data_dir/peers/`
-//! but holds bans in-memory. We persist both.
+//! but holds bans in-memory. We persist peers and operator bans.
 
+use redb::ReadableDatabase;
 use std::fs;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redb::{
     Database, DatabaseError, ReadableTable, TableDefinition, TransactionError, WriteTransaction,
@@ -47,17 +51,16 @@ fn begin_write_qr(db: &Database) -> Result<WriteTransaction, TransactionError> {
 /// shared helper, with `db = "address_book"`. See that helper's docs
 /// for the contract.
 #[allow(clippy::result_large_err)] // redb's DatabaseError shape is fixed upstream
-fn open_address_book_db(path: &Path) -> Result<Database, DatabaseError> {
+fn open_address_book_db(path: &Path, cache_bytes: usize) -> Result<Database, DatabaseError> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Instant;
-
     let repair_started = Arc::new(AtomicBool::new(false));
     let cb_started = repair_started.clone();
     let cb_path = path.display().to_string();
 
     let t0 = Instant::now();
     let db = Database::builder()
+        .set_cache_size(cache_bytes)
         .set_repair_callback(move |session| {
             let was_started = cb_started.swap(true, Ordering::SeqCst);
             let pct = session.progress() * 100.0;
@@ -94,6 +97,129 @@ fn open_address_book_db(path: &Path) -> Result<Database, DatabaseError> {
     Ok(db)
 }
 
+/// redb classifies future format versions as `Corrupted`. Preserve those
+/// files instead of feeding them to automatic corruption quarantine. These
+/// offsets are the documented redb v1-v3 header/commit-slot format; a partial
+/// or unreadable header is conservatively left to the normal open error.
+fn reject_future_file_format(path: &Path) -> Result<(), AddressBookError> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AddressBookError::Io(error.to_string())),
+    };
+    let mut header = [0u8; 193];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(error) => return Err(AddressBookError::Io(error.to_string())),
+    }
+    const MAGIC: &[u8; 9] = b"redb\x1a\x0a\xa9\x0d\x0a";
+    if &header[..MAGIC.len()] == MAGIC {
+        for version in [header[64], header[192]] {
+            if version > 3 {
+                return Err(AddressBookError::UnsupportedFileFormat { version });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a failed open says that the file itself is damaged. Locks, missing
+/// permissions, a full disk and other file formats do not.
+fn is_damage(error: &DatabaseError) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        DatabaseError::Storage(redb::StorageError::Corrupted(_)) => true,
+        DatabaseError::Storage(redb::StorageError::Io(error)) => {
+            matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Run a redb call that can panic on a damaged file. The panic is an error
+/// with the file's path; whatever the call held is dropped.
+fn contain_panic<T>(call: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|panic| {
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+            .unwrap_or_else(|| "the database reader failed".into())
+    })
+}
+
+/// Rename a damaged peer database, so a fresh one can take its place and an
+/// operator can still look at the old one.
+fn set_aside(path: &Path, reason: &str) -> Result<PathBuf, AddressBookError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut target = path.with_extension(format!("redb.corrupt-{now}"));
+    let mut attempt = 0;
+    while target.exists() {
+        attempt += 1;
+        target = path.with_extension(format!("redb.corrupt-{now}-{attempt}"));
+    }
+    fs::rename(path, &target).map_err(|e| {
+        AddressBookError::Io(format!(
+            "rename corrupt db {} -> {}: {e}",
+            path.display(),
+            target.display(),
+        ))
+    })?;
+    warn!(
+        path = %path.display(),
+        moved_to = %target.display(),
+        reason,
+        "the peer address book is damaged; it was moved aside and a new one is started. \
+         Known peers are learned again, and operator bans have to be set again",
+    );
+    Ok(target)
+}
+
+/// Move `peers.redb` aside if it cannot be read as a database, and return its
+/// new name. It holds only what the node learns again, so damage to it is no
+/// reason to refuse to start. A file in another format is left alone.
+pub fn set_aside_if_damaged(path: &Path) -> Result<Option<PathBuf>, AddressBookError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        _ => return Ok(None),
+    }
+    reject_future_file_format(path)?;
+    let reason = match contain_panic(|| {
+        Database::builder()
+            .set_cache_size(8 * 1024 * 1024)
+            .open_read_only(path)
+            .map(drop)
+    }) {
+        Ok(Err(error)) if is_damage(&error) => error.to_string(),
+        Ok(_) => return Ok(None),
+        Err(panic) => panic,
+    };
+    set_aside(path, &reason).map(Some)
+}
+
+/// Create an empty database file that only its owner can read or write. redb
+/// initializes an empty file like a missing one. Existing files keep their mode.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
 // ---- Tables ----
 
 const PEERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("peers");
@@ -110,6 +236,9 @@ pub const MAX_PEERS: usize = 5000;
 
 /// Records older than this are dropped on load — gossip will replenish.
 pub const STALE_AFTER_DAYS: u64 = 30;
+
+/// Longest time peer rows are written without waiting for the disk.
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Trim cadence: check the cap every Nth peer-write.
 const EVICT_INTERVAL_WRITES: u64 = 64;
@@ -154,6 +283,7 @@ pub struct BanRecord {
     pub until: SystemTime,
     pub count: u32,
     pub permanent: bool,
+    pub operator: bool,
 }
 
 /// What `load_all` returns. The caller wires this into `PeerManager`.
@@ -164,6 +294,7 @@ pub struct LoadedState {
     pub stale_skipped: usize,
     pub corrupt_skipped: usize,
     pub expired_bans_purged: usize,
+    pub automatic_bans_purged: usize,
     /// Rows dropped from disk because the address is not dialable —
     /// learned (non-seed) entries on loopback / unspecified / RFC1918 /
     /// link-local / multicast addresses, or port 0. Older nodes
@@ -180,6 +311,8 @@ pub enum AddressBookError {
     Db(String),
     #[error("schema mismatch: stored={stored}, current={current}")]
     SchemaMismatch { stored: u64, current: u64 },
+    #[error("unsupported redb file format {version}; database was preserved")]
+    UnsupportedFileFormat { version: u8 },
     #[error("io error: {0}")]
     Io(String),
 }
@@ -202,15 +335,25 @@ impl RedbErrorMarker for redb::TransactionError {}
 impl RedbErrorMarker for redb::TableError {}
 impl RedbErrorMarker for redb::StorageError {}
 impl RedbErrorMarker for redb::CommitError {}
+impl RedbErrorMarker for redb::SetDurabilityError {}
 
 // ---- AddressBook ----
 
 pub struct AddressBook {
     db: Database,
     writes: AtomicU64,
+    cache_bytes: usize,
+    /// When a peer row was last written with a sync to disk.
+    last_sync: Mutex<Option<Instant>>,
 }
 
 impl AddressBook {
+    /// Effective redb page-cache budget and cumulative active eviction count.
+    /// The budget is a configuration limit, not an RSS measurement.
+    pub fn cache_metrics(&self) -> (usize, u64) {
+        (self.cache_bytes, self.db.cache_stats().evictions())
+    }
+
     /// Open or create `{data_dir}/peers.redb`. On corruption, rename the
     /// damaged file to `peers.redb.corrupt-{unix_secs}` and create a fresh
     /// one. Operator can inspect or delete the rename.
@@ -221,34 +364,41 @@ impl AddressBook {
 
     /// Direct path open — used by tests.
     pub fn open_at(path: &Path) -> Result<Self, AddressBookError> {
+        Self::open_at_with_cache(path, 1024 * 1024 * 1024)
+    }
+
+    /// Open a peer database with a separate redb page-cache budget. Recovery
+    /// of a corrupt database keeps the requested budget on the replacement.
+    pub fn open_at_with_cache(path: &Path, cache_bytes: usize) -> Result<Self, AddressBookError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| AddressBookError::Io(e.to_string()))?;
         }
-        let db = match open_address_book_db(path) {
+        reject_future_file_format(path)?;
+        create_private(path).map_err(|e| AddressBookError::Io(e.to_string()))?;
+        // The file is small, so every page is checked now: a damaged page would
+        // otherwise surface in a later write, from inside the running node.
+        let opened = contain_panic(|| {
+            let mut db = open_address_book_db(path, cache_bytes)?;
+            db.check_integrity()?;
+            Ok::<_, DatabaseError>(db)
+        });
+        let damage = match opened {
+            Ok(Ok(db)) => Ok(db),
+            Ok(Err(DatabaseError::UpgradeRequired(version))) => {
+                return Err(AddressBookError::UnsupportedFileFormat { version });
+            }
+            Ok(Err(e)) if is_damage(&e) => Err(e.to_string()),
+            // Unsupported formats, live-file locks and I/O errors are not
+            // corruption. Preserve the file and fail closed for the operator.
+            Ok(Err(e)) => return Err(e.into()),
+            Err(panic) => Err(panic),
+        };
+        let db = match damage {
             Ok(db) => db,
-            Err(e) => {
-                // Corruption: rename the damaged file out of the way and
-                // start fresh. Don't lose data silently — operator sees
-                // the rename and can investigate.
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let corrupt_path: PathBuf = path.with_extension(format!("redb.corrupt-{now}"));
-                warn!(
-                    path = %path.display(),
-                    corrupt_path = %corrupt_path.display(),
-                    error = %e,
-                    "address_book open failed; renaming corrupt db and starting fresh",
-                );
-                if let Err(rename_err) = fs::rename(path, &corrupt_path) {
-                    return Err(AddressBookError::Io(format!(
-                        "rename corrupt db {} -> {}: {rename_err}",
-                        path.display(),
-                        corrupt_path.display(),
-                    )));
-                }
-                open_address_book_db(path)?
+            Err(reason) => {
+                set_aside(path, &reason)?;
+                create_private(path).map_err(|e| AddressBookError::Io(e.to_string()))?;
+                open_address_book_db(path, cache_bytes)?
             }
         };
 
@@ -285,10 +435,12 @@ impl AddressBook {
         Ok(Self {
             db,
             writes: AtomicU64::new(0),
+            cache_bytes,
+            last_sync: Mutex::new(None),
         })
     }
 
-    /// Read every row, filtering stale + corrupt; purge expired bans in
+    /// Read every row, filtering stale + corrupt; purge expired and automatic bans in
     /// the same write txn that returns to the caller.
     /// `allow_local` is the operator's `[peers] allow_local`; it widens
     /// the routability rule the sanitisation pass applies, so a LAN
@@ -378,8 +530,15 @@ impl AddressBook {
                             }
                         };
                         match decode_ban(ip, v.value()) {
+                            Ok(b) if !b.operator => {
+                                to_purge.push(k.value().to_vec());
+                                state.automatic_bans_purged += 1;
+                            }
                             Ok(b) if b.until > now_wall || b.permanent => state.bans.push(b),
-                            Ok(_) => to_purge.push(k.value().to_vec()),
+                            Ok(_) => {
+                                to_purge.push(k.value().to_vec());
+                                state.expired_bans_purged += 1;
+                            }
                             Err(_) => state.corrupt_skipped += 1,
                         }
                     }
@@ -398,7 +557,6 @@ impl AddressBook {
                 }
             }
             write_txn.commit()?;
-            state.expired_bans_purged = to_purge.len();
         }
 
         Ok(state)
@@ -571,7 +729,14 @@ impl AddressBook {
         F: FnOnce(Option<PersistedPeer>) -> Option<PersistedPeer>,
     {
         let key = encode_addr_key(addr);
-        let write_txn = begin_write_qr(&self.db)?;
+        let mut write_txn = begin_write_qr(&self.db)?;
+        // Callers run on the node's main loop, several times a second. What a
+        // crash could lose here is learned again, so the disk is waited for
+        // once per interval only. A durable commit covers those before it.
+        let durable = self.sync_due();
+        if !durable {
+            write_txn.set_durability(redb::Durability::None)?;
+        }
         let mut wrote = false;
         {
             let mut table = write_txn.open_table(PEERS)?;
@@ -597,11 +762,26 @@ impl AddressBook {
                 wrote = true;
             }
         }
-        write_txn.commit()?;
-        if wrote {
-            self.writes.fetch_add(1, Ordering::Relaxed);
+        if !wrote {
+            write_txn.abort()?;
+            return Ok(());
         }
+        write_txn.commit()?;
+        if durable {
+            *self
+                .last_sync
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn sync_due(&self) -> bool {
+        self.last_sync
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_none_or(|last| last.elapsed() >= SYNC_INTERVAL)
     }
 
     fn maybe_evict(&self) -> Result<(), AddressBookError> {
@@ -703,6 +883,7 @@ const _: fn() = || {
 mod tests {
     use super::codec::{KIND_IPV4, MAX_NAME_LEN, SCHEMA_TAG_PEER};
     use super::*;
+    use redb::ReadableTableMetadata;
     use std::net::Ipv6Addr;
 
     fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
@@ -728,6 +909,28 @@ mod tests {
     /// from disk so the node self-heals on the next boot instead of
     /// needing `peers.redb` moved aside — while keeping routable rows and
     /// operator-seeded loopback rows, which stay legitimately dialable.
+    #[test]
+    fn cache_budget_survives_reopen_and_corrupt_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.redb");
+        {
+            let book = AddressBook::open_at_with_cache(&path, 65536).unwrap();
+            assert_eq!(book.cache_metrics().0, 65536);
+        }
+        {
+            let book = AddressBook::open_at_with_cache(&path, 32768).unwrap();
+            assert_eq!(book.cache_metrics().0, 32768);
+        }
+        // Real corruption is distinct from redb 4's I/O/invalid-input errors.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[176] ^= 0xff;
+        bytes[304] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        let book = AddressBook::open_at_with_cache(&path, 16384).unwrap();
+        assert_eq!(book.cache_metrics().0, 16384);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn load_all_purges_learned_nonroutable_rows_and_keeps_seeds() {
         let dir = tempfile::tempdir().unwrap();
@@ -1102,6 +1305,7 @@ mod tests {
             until,
             count: 3,
             permanent: false,
+            operator: true,
         };
         let bytes = encode_ban(&b);
         let decoded = decode_ban(ip, &bytes).expect("decode");
@@ -1112,6 +1316,87 @@ mod tests {
     }
 
     #[test]
+    fn legacy_ban_row_decodes_as_automatic() {
+        // Original schema-1 row: tag, until (seconds), count, permanent.
+        let bytes = hex::decode("01000000006553f1000000000301").unwrap();
+        assert_eq!(bytes.len(), 14);
+        let ban = decode_ban(IpAddr::from([203, 0, 113, 8]), &bytes).unwrap();
+        assert_eq!(ban.until, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        assert_eq!(ban.count, 3);
+        assert!(ban.permanent);
+        assert!(!ban.operator);
+    }
+
+    #[test]
+    fn load_discards_legacy_bans_in_batch_and_preserves_operator_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.redb");
+        let book = AddressBook::open_at(&path).unwrap();
+        let operator_ip = IpAddr::from([203, 0, 113, 8]);
+        let future = now_secs() + Duration::from_secs(3600);
+        book.record_ban(&BanRecord {
+            ip: operator_ip,
+            until: future,
+            count: 1,
+            permanent: false,
+            operator: true,
+        })
+        .unwrap();
+        book.record_ban(&BanRecord {
+            ip: IpAddr::from([203, 0, 113, 9]),
+            until: UNIX_EPOCH,
+            count: 1,
+            permanent: false,
+            operator: true,
+        })
+        .unwrap();
+        // Seed the old layout directly in one transaction, including expired
+        // permanent bans and a new-layout automatic row with an explicit marker.
+        let txn = begin_write_qr(&book.db).unwrap();
+        {
+            let mut table = txn.open_table(BANS).unwrap();
+            for i in 1..=10_000u128 {
+                let ip = IpAddr::V6(Ipv6Addr::from(i));
+                let key = encode_ip_key(ip);
+                let mut row = vec![codec::SCHEMA_TAG_BAN];
+                row.extend_from_slice(
+                    &future
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        .to_be_bytes(),
+                );
+                row.extend_from_slice(&3u32.to_be_bytes());
+                row.push(0);
+                if i == 1 {
+                    row[1..9].copy_from_slice(&0u64.to_be_bytes());
+                    row[13] = 1;
+                } else if i == 2 {
+                    row.push(0);
+                }
+                table.insert(key.as_slice(), row.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let loaded = book.load_all(false).unwrap();
+        assert_eq!(loaded.automatic_bans_purged, 10_000);
+        assert_eq!(loaded.expired_bans_purged, 1);
+        assert_eq!(loaded.bans.len(), 1);
+        assert_eq!(loaded.bans[0].ip, operator_ip);
+        assert!(loaded.bans[0].operator);
+        // Check actual durable contents, rather than filtering on another load.
+        let read = book.db.begin_read().unwrap();
+        assert_eq!(read.open_table(BANS).unwrap().len().unwrap(), 1);
+        drop(read);
+        drop(book);
+        let reopened = AddressBook::open_at(&path).unwrap();
+        let loaded = reopened.load_all(false).unwrap();
+        assert_eq!(loaded.bans.len(), 1);
+        assert_eq!(loaded.automatic_bans_purged, 0);
+        assert_eq!(loaded.expired_bans_purged, 0);
+    }
+
+    #[test]
     fn ban_record_permanent_flag_persists() {
         let ip = IpAddr::from([10, 0, 0, 1]);
         let b = BanRecord {
@@ -1119,6 +1404,7 @@ mod tests {
             until: UNIX_EPOCH + Duration::from_secs(99_999_999_999),
             count: 1,
             permanent: true,
+            operator: true,
         };
         let decoded = decode_ban(ip, &encode_ban(&b)).expect("decode");
         assert!(decoded.permanent);

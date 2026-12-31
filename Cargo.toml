@@ -17,6 +17,9 @@ exclude = ["fuzz"]
 [workspace.package]
 version    = "0.7.0"
 edition    = "2021"
+# upstream says 1.99.0 for its whole node; these three crates build and pass their tests on the 1.98.1 that CI pins.
+# They are in the tests only: the wallet itself builds with 1.89 (`rust-version` in each tachys crate).
+rust-version = "1.98"
 license    = "MIT OR Apache-2.0" # inherited by the vendored codec crates only; the tachys crates are CC0-1.0
 repository = "https://github.com/arkadianet/ergo"
 
@@ -27,7 +30,9 @@ blake2     = "0.10"
 hex        = "0.4"
 thiserror  = "2"
 tokio      = "1"
-redb       = "2"
+redb       = { version = "4.5", features = ["cache_metrics"] }
+bytes      = "1"
+blake2b_simd = "1.0.5"
 tracing    = "0.1"
 tempfile   = "3"
 proptest   = "1"
@@ -36,6 +41,13 @@ serde_json = "1"
 num-bigint = "0.4"
 bs58       = "0.5"
 indexmap   = { version = "2", features = ["serde"] }
+
+# Inherited by the vendored codec crates only, as upstream's workspace gives them (the tachys crates name no lints).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
 
 [profile.release]
 opt-level = 3
@@ -48,3 +60,10 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# The vendored codec's own tests, built as upstream builds them (its `[profile.test]` is opt-level 1): unoptimised,
+# its serializer's deepest tests overflow the 8 MB stack .cargo/config.toml gives a test thread.
+[profile.test.package.ergo-ser]
+opt-level = 1
+[profile.test.package.ergo-primitives]
+opt-level = 1

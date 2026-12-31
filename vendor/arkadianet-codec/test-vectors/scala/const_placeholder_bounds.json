@@ -1,0 +1,52 @@
+{
+  "_note": [
+    "JVM parse verdicts recorded 2026-09-30 using scripts/jvm_serde_oracle/ErgoSerdeOracle.scala (sigma-state 6.0.6, Scala 2.12), and again on 2026-12-28 on ergo 6.0.9 (sigma-state 6.0.10).",
+    "Reproduce: send each `ergo_tree <tree_hex>` line to scala-cli run scripts/jvm_serde_oracle/ErgoSerdeOracle.scala; also probed sized, sizeless-v0, and undersized rejects with cargo run -p ergo-difftest -- --oracle --repro <hex> --surface ergo_tree.",
+    "ConstantPlaceholderSerializer.scala:16-24 reads constantStore.get(id) before constructing the node. ArrayIndexOutOfBoundsException escapes the soft-fork wrap.",
+    "The sized valid-index controls are answered as on ergo 6.0.9."
+  ],
+  "cases": [
+    {
+      "name": "sized_index_one_rejected",
+      "tree_hex": "1b0b010402d801d60a730108d3",
+      "jvm": "Reject",
+      "jvm_detail": "ArrayIndexOutOfBoundsException"
+    },
+    {
+      "name": "sizeless_index_one_rejected",
+      "tree_hex": "10010402d801d60a730108d3",
+      "jvm": "Reject",
+      "jvm_detail": "ArrayIndexOutOfBoundsException"
+    },
+    {
+      "name": "undersized_index_one_rejected",
+      "tree_hex": "1b0a010402d801d60a730108d3",
+      "jvm": "Reject",
+      "jvm_detail": "ArrayIndexOutOfBoundsException"
+    },
+    {
+      "name": "sized_index_zero_accepted",
+      "tree_hex": "1b0b010402d801d60a730008d3",
+      "jvm": "Accept",
+      "jvm_detail": null
+    },
+    {
+      "name": "sizeless_index_zero_accepted",
+      "tree_hex": "10010402d801d60a730008d3",
+      "jvm": "Accept",
+      "jvm_detail": null
+    },
+    {
+      "name": "undersized_index_zero_rejected",
+      "tree_hex": "1b0a010402d801d60a730008d3",
+      "jvm": "Reject",
+      "jvm_detail": "SerializerException"
+    },
+    {
+      "name": "oversized_index_zero_rejected",
+      "tree_hex": "1b0c010402d801d60a730008d3",
+      "jvm": "Reject",
+      "jvm_detail": "SerializerException"
+    }
+  ]
+}

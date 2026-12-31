@@ -4,7 +4,6 @@
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
-use crate::ergo_tree::{read_ergo_tree, ErgoTree};
 use crate::error::WriteError;
 use crate::register::read_registers;
 use crate::token::{Token, TokenId};
@@ -17,8 +16,49 @@ pub fn write_ergo_box_candidate_indexed(
     c: &ErgoBoxCandidate,
     token_id_table: &[TokenId],
 ) -> Result<(), WriteError> {
+    write_ergo_box_candidate_indexed_inner(w, c, token_id_table, false)
+}
+
+pub(crate) fn write_ergo_box_candidate_indexed_for_wire_check(
+    w: &mut VlqWriter,
+    c: &ErgoBoxCandidate,
+    token_id_table: &[TokenId],
+) -> Result<(), WriteError> {
+    write_ergo_box_candidate_indexed_inner(w, c, token_id_table, true)
+}
+
+fn write_ergo_box_candidate_indexed_inner(
+    w: &mut VlqWriter,
+    c: &ErgoBoxCandidate,
+    token_id_table: &[TokenId],
+    received_tree_size: bool,
+) -> Result<(), WriteError> {
     w.put_u64(c.value);
-    w.put_bytes(&c.ergo_tree_bytes);
+    let tree_bytes = c.checked_serialized_ergo_tree_bytes()?;
+    if received_tree_size
+        && c.canonical_tree_bytes.as_ref().is_ok_and(Option::is_some)
+        && c.ergo_tree.has_size
+    {
+        // Only the wire check keeps the size field as it was received; box
+        // bytes, IDs and bytesToSign use the size as written above. Keep the
+        // canonical body here so this exception only covers the size field.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L141-L182
+        let body_start = |bytes: &[u8]| -> Result<usize, WriteError> {
+            let mut reader = VlqReader::new(bytes);
+            reader
+                .get_u8()
+                .and_then(|_| reader.get_uint_to_i32())
+                .map_err(|e| WriteError::InvalidData(format!("tree size: {e}")))?;
+            Ok(reader.position())
+        };
+        let canonical_body = body_start(tree_bytes)?;
+        let received_body = body_start(&c.ergo_tree_bytes)?;
+        w.put_u8(tree_bytes[0]);
+        w.put_bytes(&c.ergo_tree_bytes[1..received_body]);
+        w.put_bytes(&tree_bytes[canonical_body..]);
+    } else {
+        w.put_bytes(tree_bytes);
+    }
     w.put_u32(c.creation_height);
     check_token_count(c.tokens.len())?;
     w.put_u8(c.tokens.len() as u8);
@@ -46,7 +86,7 @@ pub fn write_ergo_box_candidate_indexed(
         w.put_u32(idx);
         w.put_u64(token.amount);
     }
-    w.put_bytes(&c.register_bytes);
+    w.put_bytes(c.checked_register_bytes()?);
     Ok(())
 }
 
@@ -58,44 +98,20 @@ pub fn read_ergo_box_candidate_indexed(
     r: &mut VlqReader,
     token_id_table: &[TokenId],
 ) -> Result<ErgoBoxCandidate, ReadError> {
-    let value = r.get_u64()?;
-    let tree_start = r.position();
-    let ergo_tree = read_ergo_tree(r)?;
-    // Box-script ACCEPTANCE gates, skipped only when the reader is decoding a
-    // TRUSTED, already-validated source (`VlqReader::trusted`) — the node's own
-    // persisted block sections and indexer rows (#326): re-running consensus
-    // acceptance while re-reading data the node already accepted and persisted
-    // is wrong and makes such a block unreadable. The structural `read_ergo_tree`
-    // parse above still runs, so `ergo_tree_bytes` — and every identifier derived
-    // from them — is identical either way. Untrusted block / transaction bytes
-    // keep the reader untrusted, so the consensus path runs every gate; the
-    // tree-version gate is keyed to the activated script version the reader is
-    // scoped to (#327, `check_tree_version_supported`): mainnet block 545,684
-    // tx[1] output[0] holds the size-delimited `cd07021a8e6f59fd4a` (header
-    // version 5), accepted at a height whose activated version was below
-    // `VersionContext.JitActivationVersion`, where Scala's
-    // `require(ergoTreeVersion <= activatedVersion)` is inert.
-    if !r.is_trusted() {
-        crate::ergo_tree::check_tree_version_supported(
-            &ergo_tree,
-            crate::ergo_tree::reader_activated_script_version(r),
-        )?;
-        crate::ergo_tree::check_header_size_bit(&ergo_tree)?;
-        crate::ergo_tree::check_resolvable_methods(&ergo_tree)?;
-        crate::ergo_tree::check_sigma_prop_root(&ergo_tree)?;
-    }
-    let tree_end = r.position();
-    let ergo_tree_bytes = r.data_slice(tree_start, tree_end).to_vec();
-
-    read_box_tail(r, value, ergo_tree, ergo_tree_bytes, token_id_table)
+    super::in_box_window(r, |r| {
+        let value = r.get_u64()?;
+        // The parse, the acceptance gates of an untrusted reader and the
+        // canonical bytes; see `script::read_box_script`.
+        let script = super::script::read_box_script(r)?;
+        read_box_tail(r, value, script, token_id_table)
+    })
 }
 
 /// Read the box tail (creation_height, tokens, registers) and assemble the full candidate.
 fn read_box_tail(
     r: &mut VlqReader,
     value: u64,
-    ergo_tree: ErgoTree,
-    ergo_tree_bytes: Vec<u8>,
+    script: super::script::BoxScript,
     token_id_table: &[TokenId],
 ) -> Result<ErgoBoxCandidate, ReadError> {
     let creation_height = r.get_u32_exact()?;
@@ -115,24 +131,53 @@ fn read_box_tail(
             amount,
         });
     }
-    let reg_start = r.position();
     let additional_registers = read_registers(r)?;
-    let reg_end = r.position();
-    let register_bytes = r.data_slice(reg_start, reg_end).to_vec();
+    // The canonical re-serialization of the parsed registers, never the
+    // verbatim wire slice: Scala writes an output box's registers back from
+    // its parsed values (`ValueSerializer.serialize` on each stored
+    // `EvaluatedValue`), so the transaction ID commits to those bytes in the
+    // parsing context. Newly sealed output box IDs use the default context
+    // instead; keep that provenance separately below. A non-canonical register
+    // (the `TrueLeaf` opcode `7f`, a collection length above 2^32) would
+    // otherwise give the transaction a different id than the reference's.
+    // Same rule as the standalone reader, `read_ergo_box_candidate`.
+    let mut rw = VlqWriter::new();
+    crate::register::write_registers_versioned(
+        &mut rw,
+        &additional_registers,
+        r.activated_script_version().unwrap_or(3),
+    )
+    .map_err(|e| ReadError::InvalidData(format!("register re-serialize: {e}")))?;
+    let register_bytes = rw.result();
+    // Likewise the script: `ErgoTransaction` computes `bytesToSign` while it
+    // is parsed, writing each parsed output script back from its tree, so a
+    // script that cannot be written (a box constant whose index is out of
+    // the unsigned short range) fails the transaction's parse there.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L138-L142
+    script
+        .canonical_bytes
+        .as_ref()
+        .map_err(|e| ReadError::InvalidData(format!("script re-serialize: {e}")))?;
     Ok(ErgoBoxCandidate {
         value,
-        ergo_tree,
-        ergo_tree_bytes,
+        ergo_tree: script.tree,
+        ergo_tree_bytes: script.bytes,
+        canonical_tree_bytes: script.canonical_bytes,
         creation_height,
         tokens,
-        additional_registers,
-        register_bytes,
+        additional_registers: std::sync::Arc::new(additional_registers),
+        register_bytes: register_bytes.into(),
+        register_serialization_error: None,
+        box_serialization_version: 1,
+        received_box_identity: None,
+        registers_unread: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ergo_tree::ErgoTree;
     use crate::opcode::Expr;
     use crate::register::AdditionalRegisters;
     use crate::sigma_type::SigmaType;
@@ -145,6 +190,9 @@ mod tests {
             version: 0,
             has_size: true,
             constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's
@@ -153,7 +201,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }

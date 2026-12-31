@@ -1876,3 +1876,62 @@ is inconclusive in its second part, the nodes not reorganising, as in the runs o
 this finding only, not in a log.
 **Not run:** the app on a phone; the phone builds, 32-bit or 64-bit (ARM uses the stack differently, and was not
 measured before or after); `serve` itself with a peer sending the bytes; the chain, for boxes either rule refuses.
+
+## 79. The wallet wrote its session id as eight bytes where the reference node writes a number: a mistake copied with the codec it was held to
+
+The wallet's own peer codec (finding 65, `crates/tachys-net/src/wire.rs`) is held by its tests to a copy of another
+node's codec, byte for byte. That copy was of arkadianet/ergo as it stood on 2026-09-07. The node has since reached v0.19.0
+(2026-12-31), whose changelog lists the box proof the wallet asks for. With the copy moved to v0.19.0, four of the eight tests that hold the wallet's codec to it failed. Each difference was
+then read against the reference node's own source (v6.0.10, and scorex-util's `VLQReader` and `VLQWriter`), which
+is what decides: in five the wallet was wrong with the old copy, and in one the new copy is stricter than the
+reference and the wallet was left as it was.
+
+- *The session id.* A handshake's session feature is the network's four bytes and a `Long`, which the reference
+  writes with `putLong` and reads with `getLong`: ZigZag, then a number of one to ten bytes
+  (`SessionIdPeerFeatureSerializer`). The wallet wrote eight bytes as they stand, and read eight. The reference
+  reads a number from the front of whatever it is given and ignores the rest of a feature, and drops a feature it
+  cannot read (`PeerSpec.scala`), so the handshake was taken all the same. By that rule the eight bytes of a time
+  in nanoseconds, which is what the wallet sends, begin with 0x18 from before the first release until the end of
+  January 2027, and 0x18 is a whole number in itself: 24, which is 12. So every wallet has told every reference
+  node that its session is 12. That is worked from the source and not seen on a node. The reference uses the id to know a connection to itself. The wallet reads a
+  peer's session id and does nothing with it. Nothing here moves money or changes what the wallet believes.
+- *A number.* The reference reads at most ten bytes and drops what the tenth holds above the 64th bit
+  (`getULong`); the wallet refused such a number. An unsigned short there is the number's low 32 bits, which must
+  lie in 0 to 65,535 (`getUShort`); the wallet judged the whole number. A length or a count (`getUIntExact`) was
+  already read as the reference reads it.
+- *A declared address* whose length byte is under four is `getBytes` of a negative count in the reference, and the
+  handshake fails; the wallet read it as an address of no bytes.
+- *A header in sync info* must be under 1,000 bytes (`ErgoSyncInfoSerializer`, `headerBytesCount < MaxHeaderSize`);
+  the wallet took and wrote one of exactly 1,000.
+- *A feature whose bytes are not exactly what the feature is written as* (bytes after its end, a number written
+  longer than need be, a mode cut short) is now kept as it came, as an unknown feature, where the wallet read
+  what it could of it. This is the new copy's rule and not the reference's, which reads such a feature if it can
+  and drops it if not; the reference writes no such bytes, so it changes nothing read from a reference node.
+- *Left as it was.* The new copy refuses a modifiers message of a kind it does not know. The reference takes any
+  byte for the kind (`NetworkObjectTypeId.fromByte`), and so does the wallet still. The tests and the fuzz target
+  now say that the copy refuses these and compare the two on the five kinds it knows.
+
+Not gone through: the rest of what the two codecs share with each other and not, perhaps, with the reference. Two
+such were seen in passing and not changed: both take a declared address only when its marker byte is 1, and both
+refuse a modifiers message of none, which the reference at v6.0.10 reads as empty. The peer messages were otherwise
+compared with the copy only, as before.
+
+*The copy.* `vendor/arkadianet-codec/` is now the three crates at v0.19.0 (15f7c8d). It can no longer be the
+sources alone and unchanged: two manifests name integration tests that are not copied, so those four lines are
+taken out of each, and the unit tests read a page of upstream's documentation, one file of its `tests/` and 37 of
+its test vectors (2.5 MB), which are copied (`NOTICE.md` there has the account). The copy wants a newer Rust than
+the wallet (its `redb` wants 1.90, and upstream says 1.99.0 for the node; it builds and passes here on 1.98.1), so
+CI's oldest-Rust job checks the program and the libraries on 1.89 and no longer their tests. Its serializer's
+tests are built at upstream's optimisation level, without which they overflow an 8 MB stack.
+
+**Tests.** `a_session_id_and_a_number_are_written_and_read_as_the_reference_node_does`, whose bytes are worked by
+hand from the reference's rules and taken from neither codec. With `wire.rs` as it was and the new copy, it and
+four of the eight older tests in `crates/tachys-net/tests/wire.rs` fail; with the change all nine pass.
+**Run:** in a scratch checkout of this branch: the suite as CI runs it (1275 passed, 1077 of them the copy's own),
+clippy, the format check, `cargo audit` (as before: one allowed warning), `cargo +1.89 check` of the four crates
+without their tests, and the `peer_message` fuzz target for 600 s against the new copy from the corpus already
+gathered: 7.8 million runs, nothing written to `fuzz/artifacts/` (other work shared the machine)
+(`runs/2026-12-31-codec-0.19.txt`). The lines of the reference quoted here were read at v6.0.10 on GitHub.
+**Not run:** a handshake with a reference node or with a v0.19.0 node, on the rig or on a network, before or after;
+the other three fuzz targets (none reads the peer codec); the rig; the app and the phone's library, which hold
+`wire.rs`. That a v0.19.0 node's box proof is one the wallet takes is its changelog's word.

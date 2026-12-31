@@ -1,4 +1,6 @@
-use crate::autolykos::{read_solution, write_solution, AutolykosSolution};
+use crate::autolykos::{
+    read_sigma_solution, read_solution, write_sigma_solution, write_solution, AutolykosSolution,
+};
 use crate::difficulty::{read_nbits, write_nbits};
 use crate::error::WriteError;
 use ergo_primitives::digest::{blake2b256, ADDigest, Digest32, ModifierId};
@@ -11,7 +13,7 @@ pub const INITIAL_VERSION: u8 = 1;
 /// Last header version that does **not** preserve `unparsed_bytes`. From
 /// version `INTERPRETER_60_VERSION + 1` onwards (i.e. v5+), readers
 /// retain forward-compatible trailing bytes; for v2-v4 the bytes are
-/// discarded on read.
+/// left unconsumed on read.
 pub const INTERPRETER_60_VERSION: u8 = 4;
 
 /// Ergo block header: the consensus-critical metadata committed to by
@@ -44,12 +46,21 @@ pub struct Header {
     /// Three-byte miner vote vector for protocol parameter changes.
     pub votes: [u8; 3],
     /// Forward-compatible trailing bytes between the votes vector and
-    /// the PoW solution. Versions 2-4 emit these on the wire but discard
-    /// them on read; v5+ preserves them so unknown future fields can be
+    /// the PoW solution. Versions 2-4 do not consume a payload after the size
+    /// byte; v5+ preserves the payload so unknown future fields can be
     /// round-tripped without losing data.
     pub unparsed_bytes: Vec<u8>,
     /// PoW solution (Autolykos v1 for header v1, Autolykos v2 for v2+).
     pub solution: AutolykosSolution,
+}
+
+impl Header {
+    /// Whether `transactions_root` covers the witness ids after the
+    /// transaction ids. Only version 1 leaves them out.
+    /// <https://github.com/ergoplatform/ergo/blob/v6.0.8/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L57-L61>
+    pub fn commits_to_witnesses(&self) -> bool {
+        self.version != 1
+    }
 }
 
 /// Compare a header version against a threshold using **signed** byte
@@ -95,10 +106,23 @@ fn check_header_bounds(h: &Header) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Serialize a full header (with PoW solution).
+/// Serialize a full header (with PoW solution) with the node codec
+/// (ergo-core `HeaderSerializer`): P2P messages, stored header bytes, header
+/// ids and NiPoPoW proofs. A v1 PoW distance is written in the form
+/// [`crate::autolykos::node_pow_distance_bytes`] gives.
 pub fn write_header(w: &mut VlqWriter, h: &Header) -> Result<(), WriteError> {
     write_header_without_pow(w, h)?;
     write_solution(w, &h.solution)?;
+    Ok(())
+}
+
+/// Serialize a full header with the script codec (sigma-state
+/// `ErgoHeader.sigmaSerializer`), used for `SHeader` data values. It differs
+/// from [`write_header`] only in a v1 PoW distance, which is written in the
+/// form [`crate::autolykos::sigma_pow_distance_bytes`] gives.
+pub fn write_sigma_header(w: &mut VlqWriter, h: &Header) -> Result<(), WriteError> {
+    write_header_without_pow(w, h)?;
+    write_sigma_solution(w, &h.solution)?;
     Ok(())
 }
 
@@ -133,13 +157,30 @@ pub fn serialize_header_without_pow(h: &Header) -> Result<Vec<u8>, WriteError> {
     Ok(w.result())
 }
 
-/// Decode a full header (with PoW solution) from `r`.
+/// Decode a full header (with PoW solution) from `r` with the node codec
+/// (ergo-core `HeaderSerializer`). A v1 PoW distance of any value is accepted.
 ///
-/// For versions 2-4 the trailing `unparsed_bytes` payload is read but
-/// **discarded** — the returned `Header.unparsed_bytes` is always empty.
+/// For versions 2-4 the size byte is read but no payload is consumed;
+/// the returned `Header.unparsed_bytes` is always empty.
 /// For v5+ (anything `> INTERPRETER_60_VERSION`) the bytes are
 /// preserved verbatim so unknown future fields round-trip.
 pub fn read_header(r: &mut VlqReader) -> Result<Header, ReadError> {
+    read_header_with(r, read_solution)
+}
+
+/// Decode a full header from `r` with the script codec (sigma-state
+/// `ErgoHeader.sigmaSerializer`), used for `SHeader` data values. Same
+/// layout as [`read_header`], but a v1 PoW distance at or above `2^255` is
+/// refused (see [`crate::autolykos::pow_distance_fits_sigma`]).
+pub fn read_sigma_header(r: &mut VlqReader) -> Result<Header, ReadError> {
+    read_header_with(r, read_sigma_solution)
+}
+
+fn read_header_with(
+    r: &mut VlqReader,
+    read_pow: fn(&mut VlqReader, u8) -> Result<AutolykosSolution, ReadError>,
+) -> Result<Header, ReadError> {
+    let start = r.position();
     let version = r.get_u8()?;
     let parent_id = ModifierId::from_bytes(r.get_array::<32>()?);
     let ad_proofs_root = Digest32::from_bytes(r.get_array::<32>()?);
@@ -153,19 +194,23 @@ pub fn read_header(r: &mut VlqReader) -> Result<Header, ReadError> {
 
     let unparsed_bytes = if version_gt(version, INITIAL_VERSION) {
         let len = r.get_u8()? as usize;
-        let bytes = r.get_bytes(len)?;
-        if version_gt(version, INTERPRETER_60_VERSION) {
-            bytes.to_vec()
+        // Deliberately match the reference's signed Byte comparison: the
+        // solution immediately follows the size byte for versions 2-4, even
+        // when that byte is nonzero.
+        // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/header/HeaderSerializer.scala#L59-L66
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/HeaderWithoutPow.scala#L81-L91
+        if len > 0 && version_gt(version, INTERPRETER_60_VERSION) {
+            r.get_bytes(len)?.to_vec()
         } else {
-            // v2-v4 emit the bytes on the wire but drop them on read,
-            // matching Scala's HeaderSerializer.parseBody.
             Vec::new()
         }
     } else {
         Vec::new()
     };
 
-    let solution = read_solution(r, version)?;
+    let solution = read_pow(r, version)?;
+
+    r.record_header_span(start, r.position());
 
     Ok(Header {
         version,
@@ -183,7 +228,7 @@ pub fn read_header(r: &mut VlqReader) -> Result<Header, ReadError> {
     })
 }
 
-/// Serialize a full header and compute its identifier
+/// Serialize a full header with the node codec and compute its identifier
 /// (`Blake2b256(serialized_bytes)`). Returns both, since callers usually
 /// want the bytes for transmission and the id for indexing.
 pub fn serialize_header(h: &Header) -> Result<(Vec<u8>, ModifierId), WriteError> {
@@ -192,6 +237,20 @@ pub fn serialize_header(h: &Header) -> Result<(Vec<u8>, ModifierId), WriteError>
     let bytes = w.result();
     let id: ModifierId = blake2b256(&bytes).into();
     Ok((bytes, id))
+}
+
+/// Compute a node header ID from its parsed, reserialized fields. Parsing a
+/// standalone modifier can leave trailing bytes, as the reference parseBytes
+/// does. A v1 PoW distance is re-serialized in its canonical node form, so a
+/// header that arrived with a non-canonical `d` (an empty field, or leading
+/// zero bytes) gets the id of its canonical bytes. SHeader values use their
+/// received slice for identity instead.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/header/Header.scala#L62>
+pub fn header_id_from_bytes(bytes: &[u8]) -> Result<ModifierId, ReadError> {
+    let header = read_header(&mut VlqReader::new(bytes))?;
+    serialize_header(&header)
+        .map(|(_, id)| id)
+        .map_err(|error| ReadError::InvalidData(format!("header serialization: {error}")))
 }
 
 #[cfg(test)]
@@ -332,10 +391,10 @@ mod tests {
     }
 
     #[test]
-    fn header_v3_discards_unparsed_bytes_on_read() {
-        // v3 writes a length byte + content, but read discards content and returns empty
+    fn header_v3_nonzero_new_fields_size_leaves_solution_in_place() {
+        // v3 reads a size byte but does not read a payload.
         let mut w = VlqWriter::new();
-        // Write a v3 header manually with non-empty unparsed_bytes in the wire format
+        // Write a v3 header manually with a nonzero new-fields size byte.
         w.put_u8(3); // version
         w.put_bytes(&[0x01; 32]); // parent_id
         w.put_bytes(&[0x02; 32]); // ad_proofs_root
@@ -346,9 +405,9 @@ mod tests {
         write_nbits(&mut w, 0x1a01_7660); // n_bits
         w.put_u32(200_000); // height
         w.put_bytes(&[0x00; 3]); // votes
-                                 // unparsed_bytes: length=2, content=0xDE 0xAD (versions 2-4 discard content on read)
+                                 // new-fields size=2; no payload for versions 2-4
         w.put_u8(2);
-        w.put_bytes(&[0xDE, 0xAD]);
+        // No payload is consumed for version 3.
         // AutolykosSolution V2 (version > 1)
         w.put_bytes(&[0x02; 33]); // pk
         w.put_bytes(&[0xBB; 8]); // nonce
@@ -357,7 +416,7 @@ mod tests {
         let mut r = VlqReader::new(&wire);
         let decoded = read_header(&mut r).unwrap();
         assert!(r.is_empty());
-        // Content must be discarded for versions 2-4
+        // The nonzero size byte does not consume solution bytes for versions 2-4
         assert_eq!(decoded.unparsed_bytes, vec![] as Vec<u8>);
     }
 

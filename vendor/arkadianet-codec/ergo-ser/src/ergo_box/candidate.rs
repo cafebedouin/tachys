@@ -3,7 +3,6 @@
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
-use crate::ergo_tree::read_ergo_tree;
 use crate::error::WriteError;
 use crate::register::read_registers;
 use crate::token::{Token, TokenId};
@@ -12,11 +11,11 @@ use super::{check_token_count, ErgoBoxCandidate};
 
 /// Serialize ErgoBoxCandidate in standalone mode (full token IDs).
 ///
-/// Writes the raw ErgoTree bytes directly (no length prefix), matching
+/// Writes the tree's canonical bytes directly (no length prefix), matching
 /// the Scala/sigma-rust wire format.
 pub fn write_ergo_box_candidate(w: &mut VlqWriter, c: &ErgoBoxCandidate) -> Result<(), WriteError> {
     w.put_u64(c.value);
-    w.put_bytes(&c.ergo_tree_bytes);
+    w.put_bytes(c.checked_serialized_ergo_tree_bytes()?);
     w.put_u32(c.creation_height);
     check_token_count(c.tokens.len())?;
     w.put_u8(c.tokens.len() as u8);
@@ -24,69 +23,139 @@ pub fn write_ergo_box_candidate(w: &mut VlqWriter, c: &ErgoBoxCandidate) -> Resu
         w.put_bytes(token.token_id.as_bytes());
         w.put_u64(token.amount);
     }
-    w.put_bytes(&c.register_bytes);
+    w.put_bytes(c.checked_register_bytes()?);
+    Ok(())
+}
+
+/// Serialize a candidate under the ambient version, including stored node children.
+/// The transaction wire cache and a newly sealed box's default-context bytes
+/// are distinct (ValueSerializer.serializable strips constant Upcast below v3).
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValueSerializer.scala#L157-L170>
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/mempool/ErgoTransaction.scala#L163-L176>
+pub fn write_ergo_box_candidate_versioned(
+    w: &mut VlqWriter,
+    c: &ErgoBoxCandidate,
+    version: u8,
+) -> Result<(), WriteError> {
+    w.put_u64(c.value);
+    w.put_bytes(c.checked_serialized_ergo_tree_bytes()?);
+    w.put_u32(c.creation_height);
+    check_token_count(c.tokens.len())?;
+    w.put_u8(c.tokens.len() as u8);
+    for token in &c.tokens {
+        w.put_bytes(token.token_id.as_bytes());
+        w.put_u64(token.amount);
+    }
+    crate::register::write_registers_versioned(w, &c.additional_registers, version)?;
     Ok(())
 }
 
 /// Read ErgoBoxCandidate in standalone mode (full token IDs).
 ///
-/// The ErgoTree is parsed from the stream. For size-delimited trees (has_size
-/// flag set in header), this works directly. For non-size-delimited trees,
-/// the `read_ergo_tree` call consumes all remaining bytes as the tree body,
-/// so this function only works when the reader is bounded to exact box data.
-///
-/// For parsing real mainnet box bytes (which may have non-size-delimited trees),
-/// use `parse_ergo_box_bytes` which handles tree boundary detection.
+/// The tree reader consumes its parsed expression, leaving the following box
+/// fields available for both size-delimited and non-size-delimited trees.
+/// Consensus acceptance gates run on untrusted box bytes. Use
+/// [`super::parse_ergo_box_bytes`] when also checking externally supplied
+/// proposition bytes against the complete box encoding.
 pub fn read_ergo_box_candidate(r: &mut VlqReader) -> Result<ErgoBoxCandidate, ReadError> {
-    let value = r.get_u64()?;
-    let tree_start = r.position();
-    let ergo_tree = read_ergo_tree(r)?;
-    // Box-script ACCEPTANCE gates. Skipped only when the reader is decoding a
-    // TRUSTED, already-validated source (`VlqReader::trusted` — set ONLY by the
-    // indexer when re-reading its own stored `INDEXED_BOX` rows). A legacy stored
-    // row can carry a high-version size-delimited (opaque) ErgoTree that a reader
-    // scoped to activated >= 2 hard-rejects; re-validating consensus while reading the node's own
-    // already-accepted data is wrong and makes the row (and the rebuild that
-    // scans it, and apply/rollback/API materialization) unreadable. The
-    // structural `read_ergo_tree` parse above already ran, so `ergo_tree_bytes` /
-    // template-hash derivation are identical either way. For untrusted block /
-    // transaction bytes the reader is NOT trusted, so these run exactly as
-    // before — the consensus path is byte-for-byte unchanged.
-    if !r.is_trusted() {
-        crate::ergo_tree::check_tree_version_supported(
-            &ergo_tree,
-            crate::ergo_tree::reader_activated_script_version(r),
-        )?;
-        crate::ergo_tree::check_header_size_bit(&ergo_tree)?;
-        crate::ergo_tree::check_resolvable_methods(&ergo_tree)?;
-        crate::ergo_tree::check_sigma_prop_root(&ergo_tree)?;
+    // A candidate read that starts a top-level reader starts Scala's
+    // `valDefTypeStore` empty, as `read_ergo_box` does.
+    if r.position() == 0 && r.nesting_depth_base() == 0 && !r.tracks_val_bindings() {
+        return crate::transaction::with_fresh_binding_store(r, read_ergo_box_candidate_parts);
     }
-    let tree_end = r.position();
-    let ergo_tree_bytes = r.data_slice(tree_start, tree_end).to_vec();
-    let creation_height = r.get_u32_exact()?;
-    let token_count = r.get_u8()? as usize;
-    let mut tokens = Vec::with_capacity(token_count);
-    for _ in 0..token_count {
-        let token_id = TokenId::from_bytes(r.get_array::<32>()?);
-        let amount = r.get_u64()?;
-        tokens.push(Token { token_id, amount });
-    }
-    let additional_registers = read_registers(r)?;
-    // Register block = the CANONICAL re-serialization of the parsed registers,
-    // never the verbatim wire slice.
+    read_ergo_box_candidate_parts(r)
+}
+
+/// Read the candidate of a box already accepted inside an enclosing parse,
+/// such as an `SBox` constant's bytes; see [`super::read_accepted_ergo_box`].
+pub fn read_accepted_ergo_box_candidate(r: &mut VlqReader) -> Result<ErgoBoxCandidate, ReadError> {
+    read_ergo_box_candidate_parts(r)
+}
+
+pub(super) fn read_ergo_box_candidate_parts(
+    r: &mut VlqReader,
+) -> Result<ErgoBoxCandidate, ReadError> {
+    read_ergo_box_candidate_parts_in(r, None)
+}
+
+/// As [`read_ergo_box_candidate_parts`], with `ambient_tree_version` the
+/// ErgoTree version of the context the box is read in, where it is known. It
+/// applies to the registers: a script reads under the version in its header.
+pub(super) fn read_ergo_box_candidate_parts_in(
+    r: &mut VlqReader,
+    ambient_tree_version: Option<u8>,
+) -> Result<ErgoBoxCandidate, ReadError> {
+    // Top-level entry: the nesting budget must start unconsumed. See the same
+    // backstop in `read_transaction` — a leaked base shows up as a node
+    // rejecting valid input with a depth error nothing explains.
+    debug_assert_eq!(
+        r.nesting_depth_base(),
+        0,
+        "nesting depth base leaked into a top-level box-candidate parse"
+    );
+    super::in_box_window(r, |r| {
+        let value = r.get_u64()?;
+        // The parse, the acceptance gates of an untrusted reader and the
+        // canonical bytes; see `script::read_box_script`.
+        let script = super::script::read_box_script(r)?;
+        let creation_height = r.get_u32_exact()?;
+        let token_count = r.get_u8()? as usize;
+        let mut tokens = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            let token_id = TokenId::from_bytes(r.get_array::<32>()?);
+            let amount = r.get_u64()?;
+            tokens.push(Token { token_id, amount });
+        }
+        let register_start = r.position();
+        let additional_registers = match ambient_tree_version {
+            None => read_registers(r)?,
+            Some(version) => {
+                let saved = r.ergo_tree_version();
+                r.set_ergo_tree_version(Some(version));
+                let registers = read_registers(r);
+                r.set_ergo_tree_version(saved);
+                registers?
+            }
+        };
+        Ok(candidate_from_parts(
+            value,
+            script,
+            creation_height,
+            tokens,
+            additional_registers,
+            r.data_slice(register_start, r.position()),
+            r.activated_script_version().unwrap_or(3),
+        ))
+    })
+}
+
+/// A candidate from the fields a reader found, with `received_register_bytes`
+/// the register block as read and `version` the activated script version it
+/// was read under.
+pub(super) fn candidate_from_parts(
+    value: u64,
+    script: super::script::BoxScript,
+    creation_height: u32,
+    tokens: Vec<Token>,
+    additional_registers: crate::register::AdditionalRegisters,
+    received_register_bytes: &[u8],
+    version: u8,
+) -> ErgoBoxCandidate {
+    // On successful writes, the register block is the canonical
+    // re-serialization of the parsed values.
     //
-    // `write_ergo_box_candidate` emits these bytes, and a box id is
-    // `blake2b256` of the box bytes, so this block is what the id commits to.
-    // Scala derives `ErgoBox.bytes` the same way — from the parsed
+    // `write_ergo_box_candidate` emits these bytes, so a newly sealed box's
+    // canonical ID commits to this block. Whole-box readers separately retain
+    // the received ID when the original encoding differs from serialization.
+    // Scala derives a newly constructed ErgoBox.bytes the same way — from the parsed
     // `ErgoBoxCandidate`, through `ValueSerializer.serialize` on each stored
     // `EvaluatedValue` node — which CANONICALIZES the register encodings the
     // reference accepts but does not itself emit. Verified against the JVM: a
     // register whose wire bytes are `7f` (the `TrueLeaf` opcode, reachable via
     // `CaseObjectSerialization`), `80` (`FalseLeaf`) or `0105` (a Boolean
     // constant with a non-`0x01` payload) all re-serialize as `0101` / `0100`,
-    // and the box id is computed over THAT. Keeping the verbatim slice would
-    // give such a box a different id than the reference node — a silent
-    // state-root divergence on a box the reference accepts.
+    // and a newly constructed box's ID is computed over THAT. The cached ID
+    // of a parsed whole box instead commits to its original complete encoding.
     //
     // The node FORMS the reference does preserve — `Constant`, `CreateTuple`
     // (`0x86`), `ConcreteCollection` (`0x83` / packed `0x85`) and
@@ -96,19 +165,32 @@ pub fn read_ergo_box_candidate(r: &mut VlqReader) -> Result<ErgoBoxCandidate, Re
     // wallet or the reference node itself produces) these bytes are identical
     // to the wire slice they replace.
     let mut rw = VlqWriter::new();
-    crate::register::write_registers(&mut rw, &additional_registers)
-        .map_err(|e| ReadError::InvalidData(format!("register re-serialize: {e}")))?;
-    let register_bytes = rw.result();
+    // ErgoBox.parse retains received bytes; a write failure must not prevent
+    // reading the box's value or bytes. Deliberately delay the JVM exception
+    // until a structured write, including nested SBox values in registers.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBox.scala#L214-L227
+    let register_serialization_error =
+        crate::register::write_registers_versioned(&mut rw, &additional_registers, version).err();
+    let register_bytes = if register_serialization_error.is_some() {
+        received_register_bytes.to_vec()
+    } else {
+        rw.result()
+    };
 
-    Ok(ErgoBoxCandidate {
+    ErgoBoxCandidate {
         value,
-        ergo_tree,
-        ergo_tree_bytes,
+        ergo_tree: script.tree,
+        ergo_tree_bytes: script.bytes,
+        canonical_tree_bytes: script.canonical_bytes,
         creation_height,
         tokens,
-        additional_registers,
-        register_bytes,
-    })
+        additional_registers: std::sync::Arc::new(additional_registers),
+        register_bytes: register_bytes.into(),
+        register_serialization_error,
+        box_serialization_version: version,
+        received_box_identity: None,
+        registers_unread: false,
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +211,9 @@ mod tests {
             version: 0,
             has_size: true,
             constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's
@@ -137,7 +222,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -192,16 +279,12 @@ mod tests {
         assert!(res.is_ok(), "v0-no-size box script must parse, got {res:?}");
     }
 
-    /// Size-0 Unparsed trees remain writable: Scala re-emits
-    /// `UnparsedErgoTree.propositionBytes` verbatim (incl. `header‖0x00`).
-    /// The Bug #19 re-decode hazard after canonical height rewrite is handled
-    /// in the difftest harness as `WriteRejected`, not by rejecting here on
-    /// consensus id / bytes_to_sign paths.
+    /// A tree kept unparsed is written as it was read: Scala re-emits
+    /// `UnparsedErgoTree.propositionBytes` verbatim.
     #[test]
-    fn write_preserves_size_zero_unparsed_tree_bytes() {
-        let tree_bytes = hex::decode("eb00").unwrap();
-        let mut tr = VlqReader::new(&tree_bytes);
-        let tree = read_ergo_tree(&mut tr).expect("size-0 tree wraps");
+    fn write_preserves_unparsed_tree_bytes() {
+        let tree_bytes = hex::decode("eb01fd").unwrap();
+        let tree = read_ergo_tree(&mut VlqReader::new(&tree_bytes)).expect("kept unparsed");
         let candidate = ErgoBoxCandidate::from_trusted_raw_parts(
             235,
             tree,
@@ -214,20 +297,15 @@ mod tests {
         let mut w = VlqWriter::new();
         write_ergo_box_candidate(&mut w, &candidate).expect("Scala-parity write must succeed");
         let out = w.result();
-        // value 235 = 0xeb, then tree eb00, then height 11620 = e45a, tokens 0, regs 0
-        assert!(
-            out.windows(2).any(|w| w == tree_bytes.as_slice()),
-            "preserved tree bytes must appear in the encoding: {}",
-            hex::encode(&out)
-        );
+        // Value 235, the tree, height 11620, no tokens, no registers.
+        assert_eq!(hex::encode(&out), "eb01eb01fde45a0000");
     }
 
-    /// Indexed writer likewise preserves size-0 Unparsed tree bytes.
+    /// The indexed writer likewise preserves the bytes of an unparsed tree.
     #[test]
-    fn indexed_write_preserves_size_zero_unparsed_tree_bytes() {
-        let tree_bytes = hex::decode("cb00").unwrap();
-        let mut tr = VlqReader::new(&tree_bytes);
-        let tree = read_ergo_tree(&mut tr).expect("size-0 tree wraps");
+    fn indexed_write_preserves_unparsed_tree_bytes() {
+        let tree_bytes = hex::decode("cb01fd").unwrap();
+        let tree = read_ergo_tree(&mut VlqReader::new(&tree_bytes)).expect("kept unparsed");
         let candidate = ErgoBoxCandidate::from_trusted_raw_parts(
             1,
             tree,
@@ -241,11 +319,8 @@ mod tests {
         write_ergo_box_candidate_indexed(&mut w, &candidate, &[])
             .expect("indexed Scala-parity write must succeed");
         let out = w.result();
-        assert!(
-            out.windows(2).any(|w| w == tree_bytes.as_slice()),
-            "preserved tree bytes must appear in the encoding: {}",
-            hex::encode(&out)
-        );
+        // Value 1, the tree, height 115, no tokens, no registers.
+        assert_eq!(hex::encode(&out), "01cb01fd730000");
     }
 
     // ----- round-trips -----

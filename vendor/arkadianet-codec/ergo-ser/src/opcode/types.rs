@@ -1,5 +1,6 @@
 use crate::sigma_type::SigmaType;
 use crate::sigma_value::SigmaValue;
+use ergo_primitives::reader::ReadError;
 
 /// Maximum byte value that encodes an inline Constant (type code), not an opcode.
 pub(super) const LAST_CONSTANT_CODE: u8 = 0x70;
@@ -11,11 +12,44 @@ pub(super) const LAST_CONSTANT_CODE: u8 = 0x70;
 /// stay consensus-compatible (Scala does not soft-fork this into an
 /// `UnparsedErgoTree`), as well as to bound stack use. No real ErgoTree comes
 /// close to this depth.
-pub(super) const MAX_EXPR_DEPTH: usize = 110;
+pub(crate) const MAX_EXPR_DEPTH: usize = 110;
+
+/// Scala `sigma.util.MaxArrayLength`: `safeNewArray` refuses to allocate more
+/// items than this (`sigma/util/package.scala:7-13`).
+pub(crate) const MAX_ARRAY_LENGTH: usize = 100_000;
+
+/// Scala `safeNewArray(len)`: a count above [`MAX_ARRAY_LENGTH`] throws a
+/// `RuntimeException` before any item is read. It is not a
+/// `ValidationException`, so a size-delimited tree does not degrade on it.
+pub(crate) fn check_array_length(len: usize, what: &str) -> Result<(), ReadError> {
+    if len > MAX_ARRAY_LENGTH {
+        return Err(ReadError::HardReject(format!(
+            "cannot allocate {what} with {len} items: max limit is {MAX_ARRAY_LENGTH} (Scala safeNewArray)"
+        )));
+    }
+    Ok(())
+}
 
 /// Convenience alias used at the [`crate::ergo_tree`] boundary, where
 /// the body of a tree is just a single root [`Expr`].
 pub type Body = Expr;
+
+/// Preserved wire bytes and the validation failure caught by the tree reader.
+/// Unclassified parser failures never acquire soft-fork authorization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnparsedErgoTree {
+    pub bytes: Vec<u8>,
+    pub validation_error: Option<(u16, Vec<u8>)>,
+}
+
+impl From<Vec<u8>> for UnparsedErgoTree {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            validation_error: None,
+        }
+    }
+}
 
 /// A parsed expression node in an ErgoTree body — either an inline
 /// constant or an opcode node with a typed payload.
@@ -34,10 +68,8 @@ pub enum Expr {
     /// re-serialization is byte-identical, matching Scala's preserved
     /// `propositionBytes`. It is never a sub-expression and never produced by
     /// the body parser; it evaluates to a hard error (Scala throws on an
-    /// unparsed tree unless its error is an *active* soft-fork — which this node
-    /// does not currently model, consistent with not tracking soft-forked
-    /// validation-rule activation).
-    Unparsed(Vec<u8>),
+    /// unparsed tree unless its error is an active soft-fork).
+    Unparsed(UnparsedErgoTree),
 }
 
 /// One opcode-tagged IR node: the dispatch byte plus the typed payload
@@ -383,7 +415,7 @@ pub(super) fn opcode_pattern(op: u8) -> Option<ArgPattern> {
         0xB3 => Some(Two),     // Append
         0xB4 => Some(Three),   // Slice
         0xB5 => Some(Two),     // Filter
-        0xB6 => Some(Zero),    // AvlTreeCode (deprecated)
+        0xB6 => Some(Four),    // CreateAvlTree: flags, digest, keyLength, valueLengthOpt
         // 0xB7 TreeLookup — Scala registers QuadrupleSerializer at
         // ValueSerializer.scala:55 with 3 inputs (tree, key, proof) +
         // 1 output type. Wire arity = 3. Scala deserializes OK then
@@ -539,6 +571,8 @@ pub fn opcode_name(op: u8) -> &'static str {
         0xB3 => "Append",
         0xB4 => "Slice",
         0xB5 => "Filter",
+        0xB6 => "CreateAvlTree",
+        0xB7 => "TreeLookup",
         0xB8 => "FlatMap",
         0xC1 => "ExtractAmount",
         0xC2 => "ExtractScriptBytes",
@@ -581,6 +615,13 @@ pub fn opcode_name(op: u8) -> &'static str {
         0xEF => "LogicalNot",
         0xF0 => "Negation",
         0xF1 => "BitInversion",
+        0xF2 => "BitOr",
+        0xF3 => "BitAnd",
+        0xF4 => "BinXor",
+        0xF5 => "BitXor",
+        0xF6 => "BitShiftRight",
+        0xF7 => "BitShiftLeft",
+        0xF8 => "BitShiftRightZeroed",
         0xFE => "Context",
         0xFF => "XorOf",
         _ => "???",
@@ -821,4 +862,64 @@ pub fn find_v3_only_method(expr: &Expr) -> Option<(u8, u8)> {
 /// hard-rejects the box. Superset of [`find_v3_only_method`] (adds unknown methods).
 pub fn find_unresolved_v5_method(expr: &Expr) -> Option<(u8, u8)> {
     find_method_matching(expr, |t, m| !is_v5_method(t, m))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Oracle: scripts/jvm_serde_oracle/ErgoSerdeOracle.scala
+    //! Oracle: test-vectors/ergo-sigma/cost-ledger/fixtures/op-fixed/zero-cost-rejects.json.gz
+
+    use super::*;
+    use crate::opcode::{parse_expr, write_expr};
+    use ergo_primitives::{reader::VlqReader, writer::VlqWriter};
+
+    // ----- round-trips -----
+
+    #[test]
+    fn create_avl_tree_four_operands_roundtrip() {
+        let bytes = hex::decode("b602010e0004402800").unwrap();
+        let mut reader = VlqReader::new(&bytes);
+        let expr = parse_expr(&mut reader, 0, 3).unwrap();
+        let Expr::Op(IrNode {
+            opcode: 0xB6,
+            payload: Payload::Four(flags, digest, key_length, value_length),
+        }) = &expr
+        else {
+            panic!("expected four CreateAvlTree operands: {expr:?}");
+        };
+        for (operand, expected) in [
+            (flags, SigmaType::SByte),
+            (digest, SigmaType::coll(SigmaType::SByte)),
+            (key_length, SigmaType::SInt),
+            (value_length, SigmaType::option(SigmaType::SInt)),
+        ] {
+            assert!(matches!(operand.as_ref(), Expr::Const { tpe, .. } if *tpe == expected));
+        }
+        let mut writer = VlqWriter::new();
+        write_expr(&mut writer, &expr, false).unwrap();
+        assert_eq!(writer.result(), bytes);
+    }
+
+    #[test]
+    fn create_avl_tree_expression_operand_roundtrip() {
+        // Height is an Int expression in the keyLength slot, not a constant.
+        let bytes = hex::decode("b602010e00a32800").unwrap();
+        let expr = parse_expr(&mut VlqReader::new(&bytes), 0, 3).unwrap();
+        assert!(matches!(&expr, Expr::Op(IrNode {
+            payload: Payload::Four(_, _, key_length, _), ..
+        }) if matches!(key_length.as_ref(), Expr::Op(IrNode { opcode: 0xA3, .. }))));
+        let mut writer = VlqWriter::new();
+        write_expr(&mut writer, &expr, false).unwrap();
+        assert_eq!(writer.result(), bytes);
+    }
+
+    // ----- error paths -----
+
+    #[test]
+    fn create_avl_tree_truncated_operands_rejected() {
+        let bytes = hex::decode("b602010e0004402800").unwrap();
+        for length in 1..bytes.len() {
+            assert!(parse_expr(&mut VlqReader::new(&bytes[..length]), 0, 3).is_err());
+        }
+    }
 }

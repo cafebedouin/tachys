@@ -12,6 +12,7 @@
 //! the dispatch table is the consensus contract; the read and write
 //! sides each consume it independently.
 
+mod constructor;
 mod parse;
 mod types;
 mod walk;
@@ -20,11 +21,24 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use parse::{parse_body, parse_expr};
+pub(crate) use constructor::check_built_types;
+pub use constructor::{
+    check_rebuilt_constructor, ConstructorError, ConstructorType, ConstructorTypes,
+};
+pub use parse::{parse_body, parse_body_for_substitution, parse_expr};
 pub use types::{
     find_unresolved_v5_method, find_v3_only_method, is_known_method, is_v3_only_method,
     is_v5_method, is_v6_method, method_explicit_type_args_count, opcode_name, Body, Expr, IrNode,
-    Payload,
+    Payload, UnparsedErgoTree,
 };
 pub use walk::{children, node_opcode, preorder};
-pub use write::{write_body, write_expr, write_expr_segregating, ConstantSink};
+pub use write::{
+    boolean_leaf, concrete_bool_collection, is_relation2, relation2_bool_pair, serializable_expr,
+    write_body, write_expr, write_expr_segregating, write_expr_versioned, written_opcode,
+    ConstantSink,
+};
+
+pub(crate) use parse::{
+    parse_body_with_constants, parse_value_expr, BoundTypes, ParsedRoot, ValueTypes,
+};
+pub(crate) use types::{check_array_length, MAX_EXPR_DEPTH};

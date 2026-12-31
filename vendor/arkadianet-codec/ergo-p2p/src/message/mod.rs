@@ -12,7 +12,7 @@ use ergo_primitives::writer::VlqWriter;
 use thiserror::Error;
 
 use crate::handshake::HandshakeError;
-use crate::types::{InvData, ModifiersData, NipopowProofData, SnapshotsInfo};
+use crate::types::{InvData, ModifierTypeId, ModifiersData, NipopowProofData, SnapshotsInfo};
 
 // ---- Message codes [protocol, verified against Scala source] ----
 
@@ -32,19 +32,21 @@ pub const CODE_UTXO_CHUNK: u8 = 81;
 pub const CODE_GET_NIPOPOW_PROOF: u8 = 90;
 pub const CODE_NIPOPOW_PROOF: u8 = 91;
 
-const MAX_INV_OBJECTS: usize = 400;
+/// Maximum IDs in one Inv or RequestModifier payload.
+pub const MAX_INV_OBJECTS: usize = 400;
+const MAX_MODIFIERS: usize = 400;
 const MODIFIER_ID_SIZE: usize = 32;
 const MAX_MODIFIER_MESSAGE_SIZE: usize = 2_048_576;
-const MAX_MODIFIER_WITH_RESERVE: usize = MAX_MODIFIER_MESSAGE_SIZE * 4;
+/// Upper bound on the encoded size of one `Modifier` (code 33) payload; the
+/// encoder drops entries past it.
+pub const MAX_MODIFIER_WITH_RESERVE: usize = MAX_MODIFIER_MESSAGE_SIZE * 4;
 
 /// Smallest possible on-wire size of one `Modifiers` entry: a 32-byte
-/// modifier id plus the ≥1-byte VLQ length prefix of its payload. `count`
-/// is a VLQ that `get_u32_exact` bounds only to i32::MAX, so the up-front
-/// `Vec::with_capacity` is capped at `remaining / MIN_MODIFIER_ENTRY_BYTES`
-/// — the most entries the payload can physically hold. The per-entry size
-/// accounting below still enforces `MAX_MODIFIER_WITH_RESERVE`; this only
-/// stops a tiny packet claiming `count = i32::MAX` from reserving ~120 GiB
-/// before the first entry is read.
+/// modifier id plus the ≥1-byte VLQ length prefix of its payload. The
+/// semantic count cap is applied before allocation, and the up-front
+/// `Vec::with_capacity` is additionally capped at
+/// `remaining / MIN_MODIFIER_ENTRY_BYTES`. The per-entry size accounting below
+/// still enforces `MAX_MODIFIER_WITH_RESERVE`.
 const MIN_MODIFIER_ENTRY_BYTES: usize = MODIFIER_ID_SIZE + 1;
 
 /// Smallest on-wire size of one `SnapshotsInfo` entry: a ≥1-byte zig-zag VLQ
@@ -59,6 +61,10 @@ pub enum MessageError {
     EmptyInv,
     #[error("too many inv objects: {0} (max {MAX_INV_OBJECTS})")]
     TooManyInv(usize),
+    #[error("too many modifiers: {0} (max {MAX_MODIFIERS})")]
+    TooManyModifiers(usize),
+    #[error("unknown modifier type: {0}")]
+    UnknownModifierType(u8),
     #[error("empty modifiers list")]
     EmptyModifiers,
     #[error("modifier message too large: {0} bytes")]
@@ -129,19 +135,32 @@ pub fn deserialize_inv(payload: &[u8]) -> Result<InvData, MessageError> {
 
 // ---- ModifiersData (code 33) ----
 
+const MODIFIERS_HEADER_RESERVE: usize = 5;
+const MODIFIER_ENTRY_RESERVE: usize = MODIFIER_ID_SIZE + 4;
+
+/// Whether a single stored modifier fits the code-33 encoder's size reserve.
+/// Uses lengths only, avoiding a payload allocation/copy for inventory checks.
+pub fn single_modifier_fits(byte_len: usize) -> bool {
+    byte_len <= MAX_MODIFIER_WITH_RESERVE - MODIFIERS_HEADER_RESERVE - MODIFIER_ENTRY_RESERVE
+}
+
 pub fn serialize_modifiers(data: &ModifiersData) -> Result<Vec<u8>, MessageError> {
+    if ModifierTypeId::from_byte(data.type_id).is_none() {
+        return Err(MessageError::UnknownModifierType(data.type_id));
+    }
     if data.modifiers.is_empty() {
         return Err(MessageError::EmptyModifiers);
     }
-    let mut w = VlqWriter::new();
-    w.put_u8(data.type_id);
+    if data.modifiers.len() > MAX_MODIFIERS {
+        return Err(MessageError::TooManyModifiers(data.modifiers.len()));
+    }
 
     // Count modifiers that fit within the size reserve.
-    let header_len = 5; // type_id(1) + count(4 VLQ worst case)
+    let header_len = MODIFIERS_HEADER_RESERVE; // type_id + count VLQ reserve
     let mut msg_size = header_len;
     let mut msg_count = 0usize;
     for (_, modifier) in &data.modifiers {
-        let entry_size = MODIFIER_ID_SIZE + 4 + modifier.len(); // id + len + data
+        let entry_size = MODIFIER_ENTRY_RESERVE + modifier.len(); // id + len + data
         if msg_size + entry_size <= MAX_MODIFIER_WITH_RESERVE {
             msg_count += 1;
         }
@@ -156,6 +175,8 @@ pub fn serialize_modifiers(data: &ModifiersData) -> Result<Vec<u8>, MessageError
         return Err(MessageError::ModifiersTooLarge(msg_size));
     }
 
+    let mut w = VlqWriter::with_capacity(msg_size.min(MAX_MODIFIER_WITH_RESERVE));
+    w.put_u8(data.type_id);
     w.put_u32(msg_count as u32);
     for (id, modifier) in data.modifiers.iter().take(msg_count) {
         w.put_bytes(id);
@@ -165,12 +186,45 @@ pub fn serialize_modifiers(data: &ModifiersData) -> Result<Vec<u8>, MessageError
     Ok(w.result())
 }
 
-pub fn deserialize_modifiers(payload: &[u8]) -> Result<ModifiersData, MessageError> {
+/// The type of a `Modifiers` payload, and each entry's id with the bytes the
+/// entry takes on the wire.
+pub type ModifierEntries = (u8, Vec<([u8; 32], usize)>);
+
+/// List the entries of a `Modifiers` payload without copying the modifiers. An
+/// entry past the end of the payload is left out.
+pub fn modifier_entries(payload: &[u8]) -> Result<ModifierEntries, MessageError> {
     let mut r = VlqReader::new(payload);
     let type_id = r.get_u8()?;
     let count = r.get_u32_exact()? as usize;
+    let mut entries = Vec::with_capacity(count.min(MAX_MODIFIERS));
+    for _ in 0..count.min(MAX_MODIFIERS) {
+        let before = r.remaining();
+        let Ok(id_bytes) = r.get_bytes(MODIFIER_ID_SIZE) else {
+            break;
+        };
+        let mut id = [0u8; 32];
+        id.copy_from_slice(id_bytes);
+        let Ok(len) = r.get_u32_exact() else { break };
+        if r.get_bytes(len as usize).is_err() {
+            break;
+        }
+        entries.push((id, before - r.remaining()));
+    }
+    Ok((type_id, entries))
+}
+
+pub fn deserialize_modifiers(payload: &[u8]) -> Result<ModifiersData, MessageError> {
+    let mut r = VlqReader::new(payload);
+    let type_id = r.get_u8()?;
+    if ModifierTypeId::from_byte(type_id).is_none() {
+        return Err(MessageError::UnknownModifierType(type_id));
+    }
+    let count = r.get_u32_exact()? as usize;
     if count == 0 {
         return Err(MessageError::EmptyModifiers);
+    }
+    if count > MAX_MODIFIERS {
+        return Err(MessageError::TooManyModifiers(count));
     }
 
     let header_len = 5;
@@ -182,7 +236,7 @@ pub fn deserialize_modifiers(payload: &[u8]) -> Result<ModifiersData, MessageErr
         id.copy_from_slice(id_bytes);
         let obj_len = r.get_u32_exact()? as usize;
         // Size accounting MUST mirror serialize_modifiers' entry_size
-        // (`MODIFIER_ID_SIZE + 4 + modifier.len()`) — the +4 is the
+        // (`MODIFIER_ENTRY_RESERVE + modifier.len()`) — the +4 is the
         // u32 length prefix written before each payload. Without it
         // the reserve check undercounts by 4 × count and a crafted
         // payload of `count` entries with `obj_len` close to the cap
@@ -280,7 +334,9 @@ pub fn serialize_sync_info(info: &SyncInfo) -> Result<Vec<u8>, MessageError> {
             w.put_u8(SYNC_V2_MARKER as u8);
             w.put_u8(headers.len() as u8);
             for header_bytes in headers {
-                if header_bytes.len() > MAX_HEADER_SIZE {
+                // Match Scala's strict `< MaxHeaderSize` acceptance bound so
+                // this encoder never emits a V2 header the reference rejects.
+                if header_bytes.len() >= MAX_HEADER_SIZE {
                     return Err(MessageError::PayloadTooLarge(header_bytes.len()));
                 }
                 w.put_u16(header_bytes.len() as u16);
@@ -339,7 +395,9 @@ pub fn deserialize_sync_info(payload: &[u8]) -> Result<SyncInfo, MessageError> {
         let mut headers = Vec::with_capacity(count);
         for _ in 0..count {
             let header_len = r.get_u16()? as usize;
-            if header_len > MAX_HEADER_SIZE {
+            // Scala `ErgoSyncInfoSerializer.parse` uses `require(headerBytesCount <
+            // MaxHeaderSize)`, so exactly `MAX_HEADER_SIZE` is rejected too.
+            if header_len >= MAX_HEADER_SIZE {
                 return Err(MessageError::PayloadTooLarge(header_len));
             }
             let bytes = r.get_bytes(header_len)?;
@@ -440,7 +498,11 @@ pub fn serialize_manifest(data: &[u8]) -> Result<Vec<u8>, MessageError> {
 }
 
 pub fn deserialize_manifest(payload: &[u8]) -> Result<Vec<u8>, MessageError> {
-    if payload.len() > 4_000_000 {
+    deserialize_snapshot_part(payload, 4_000_000)
+}
+
+fn deserialize_snapshot_part(payload: &[u8], max: usize) -> Result<Vec<u8>, MessageError> {
+    if payload.len() > max {
         return Err(MessageError::PayloadTooLarge(payload.len()));
     }
     let mut r = VlqReader::new(payload);
@@ -470,11 +532,15 @@ pub fn deserialize_get_utxo_chunk(payload: &[u8]) -> Result<[u8; 32], MessageErr
 }
 
 pub fn serialize_utxo_chunk(data: &[u8]) -> Result<Vec<u8>, MessageError> {
-    serialize_manifest(data) // same format (incl. the 4 MB cap)
+    // Same format, incl. the 4 MB cap: receivers in use refuse a larger chunk.
+    serialize_manifest(data)
 }
 
+/// Parse a snapshot chunk: the manifest format, with the larger limit of
+/// [`MAX_CHUNK_PAYLOAD_SIZE`](crate::connection::MAX_CHUNK_PAYLOAD_SIZE),
+/// because a server does not bound what lies below one manifest leaf.
 pub fn deserialize_utxo_chunk(payload: &[u8]) -> Result<Vec<u8>, MessageError> {
-    deserialize_manifest(payload) // same format
+    deserialize_snapshot_part(payload, crate::connection::MAX_CHUNK_PAYLOAD_SIZE)
 }
 
 // ---- NiPoPoW messages (codes 90-91) ----

@@ -1,8 +1,8 @@
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::WriteError;
-use crate::sigma_type::{write_type, SigmaType};
-use crate::sigma_value::{write_constant, SigmaValue};
+use crate::sigma_type::{write_type_versioned, SigmaType};
+use crate::sigma_value::{write_constant_versioned, SigmaValue};
 
 use super::types::{opcode_pattern, ArgPattern, Body, Expr, IrNode, Payload};
 
@@ -13,29 +13,27 @@ use super::types::{opcode_pattern, ArgPattern, Body, Expr, IrNode, Payload};
 /// byte-identical to the reference. A genuine `Coll[Boolean]` operand is an
 /// `Op(0x85, ..)`, not a bool `Const`, so it never matches here.
 ///
-/// `0x85` in a Relation2 operand position is reserved for this compact form
-/// (the reader in `opcode/parse.rs` treats a leading `0x85` there as the packed
-/// pair), so a *bare* `BoolCollection` first operand is a grammar edge that
-/// valid Scala-produced trees never emit — this writer is consistent with that
-/// reader. Relation2 opcodes are `0x8F`–`0x94` (Lt/Le/Gt/Ge/Eq/Neq), `0xEC`
-/// (BinOr), `0xED` (BinAnd) and `0xF4` (BinXor) — keyed via `opcode_pattern`.
-fn relation2_bool_pair(opcode: u8, a: &Expr, b: &Expr) -> Option<(bool, bool)> {
-    if !matches!(opcode_pattern(opcode), Some(ArgPattern::Relation2)) {
+/// The reader (`opcode/parse.rs`) takes a leading `0x85` in the first operand
+/// position as this packed pair, and refuses an all-constant `Coll[Boolean]`
+/// there. Relation2 opcodes are `0x8F`–`0x94`
+/// (Lt/Le/Gt/Ge/Eq/Neq), `0xEC` (BinOr), `0xED` (BinAnd) and `0xF4` (BinXor) —
+/// keyed via `opcode_pattern`.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/trees/Relation2Serializer.scala>
+#[inline]
+pub fn relation2_bool_pair(opcode: u8, a: &Expr, b: &Expr) -> Option<(bool, bool)> {
+    if !is_relation2(opcode) {
         return None;
     }
-    match (a, b) {
-        (
-            Expr::Const {
-                tpe: SigmaType::SBoolean,
-                val: SigmaValue::Boolean(left),
-            },
-            Expr::Const {
-                tpe: SigmaType::SBoolean,
-                val: SigmaValue::Boolean(right),
-            },
-        ) => Some((*left, *right)),
-        _ => None,
-    }
+    // `TrueLeaf` / `FalseLeaf` are Boolean constants here too, so a relation
+    // over them packs like one over `01 01` / `01 00` (see [`boolean_leaf`]).
+    let boolean = |e: &Expr| match e {
+        Expr::Const {
+            tpe: SigmaType::SBoolean,
+            val: SigmaValue::Boolean(b),
+        } => Some(*b),
+        other => boolean_leaf(other),
+    };
+    Some((boolean(a)?, boolean(b)?))
 }
 
 /// The packed bit values if `node` is a `ConcreteCollection` (`0x83`) whose
@@ -49,7 +47,8 @@ fn relation2_bool_pair(opcode: u8, a: &Expr, b: &Expr) -> Option<(bool, bool)> {
 /// `HEIGHT > 5` element, a `ValUse`, a nested `Op` — returns `None`, so it stays
 /// the generic `0x83` `ConcreteCollection` whose items segregate individually
 /// (the `Coll[Int]` / mixed-`Coll[Boolean]` control paths).
-fn concrete_bool_collection(node: &IrNode) -> Option<Vec<bool>> {
+#[inline]
+pub fn concrete_bool_collection(node: &IrNode) -> Option<Vec<bool>> {
     if node.opcode != 0x83 {
         return None;
     }
@@ -66,9 +65,84 @@ fn concrete_bool_collection(node: &IrNode) -> Option<Vec<bool>> {
                 tpe: SigmaType::SBoolean,
                 val: SigmaValue::Boolean(b),
             } => Some(*b),
-            _ => None,
+            other => boolean_leaf(other),
         })
         .collect()
+}
+
+/// `TrueLeaf` / `FalseLeaf` (opcodes 0x7F / 0x80) as the Boolean they are.
+///
+/// Scala declares both as `ConstantNode`s (`values.scala:771`, `:782`), so the
+/// parser accepts the bare opcode while every write treats them as constants:
+/// `ValueSerializer.serialize` sends a `Constant` through `ConstantSerializer`
+/// or the segregation store (`ValueSerializer.scala:362-370`), and a
+/// `Coll[Boolean]` of them counts as constants for the packed `0x85` form
+/// (`values.scala:871`). The writer never emits the opcode form.
+#[inline]
+pub fn boolean_leaf(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Op(IrNode {
+            opcode: 0x7F,
+            payload: Payload::Zero,
+        }) => Some(true),
+        Expr::Op(IrNode {
+            opcode: 0x80,
+            payload: Payload::Zero,
+        }) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `opcode` is written by `Relation2Serializer`: `Lt`/`Le`/`Gt`/`Ge`/
+/// `Eq`/`Neq` (`0x8F`–`0x94`), `BinOr` (`0xEC`), `BinAnd` (`0xED`) and
+/// `BinXor` (`0xF4`).
+#[inline]
+pub fn is_relation2(opcode: u8) -> bool {
+    matches!(opcode_pattern(opcode), Some(ArgPattern::Relation2))
+}
+
+/// The opcode a node is written with. Like `MethodCall.companion`, a method
+/// call without arguments is written as a `PropertyCall` (`0xDB`), also an
+/// accepted noncanonical wire node; like `ValDef.companion`, a `FunDef` read
+/// with no type arguments is a `ValDef` (`0xD6`) and is written as one.
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1351
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L951
+#[inline]
+pub fn written_opcode(node: &IrNode) -> u8 {
+    match &node.payload {
+        Payload::MethodCall { args, .. } if args.is_empty() => 0xDB,
+        Payload::FunDef { tpe_args, .. } if tpe_args.is_empty() => 0xD6,
+        _ => node.opcode,
+    }
+}
+
+/// `ValueSerializer.serializable`: before tree version 3 an `Upcast` whose
+/// input is a constant is written as that constant. It feeds the constant
+/// match only: a cast whose input is not a constant keeps its own opcode and
+/// serializer. The version is compared as a signed byte, as the JVM does.
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValueSerializer.scala#L157-L170
+#[inline]
+pub fn serializable_expr(expr: &Expr, tree_version: u8) -> &Expr {
+    match expr {
+        Expr::Op(IrNode {
+            opcode: 0x7e,
+            payload: Payload::NumericCast { input, .. },
+        }) if (tree_version as i8) < 3 && matches!(input.as_ref(), Expr::Const { .. }) => {
+            input.as_ref()
+        }
+        _ => expr,
+    }
+}
+
+/// Collection expression counts use the reference's unsigned-short field.
+/// Caller-constructed IR must fit that field before any narrowing or packing.
+fn collection_count(count: usize) -> Result<u16, WriteError> {
+    u16::try_from(count).map_err(|_| {
+        WriteError::InvalidData(format!(
+            "collection expression has {count} elements, maximum is {}",
+            u16::MAX
+        ))
+    })
 }
 
 /// Constant sink for the segregation write pass — the Rust analogue of Scala's
@@ -125,7 +199,7 @@ pub fn write_body(
     constant_segregation: bool,
 ) -> Result<(), WriteError> {
     let _ = constant_segregation;
-    write_expr_inner(w, body, None)
+    write_expr_inner(w, body, None, 3)
 }
 
 /// Serialize a single expression to the byte stream (no constant extraction).
@@ -135,7 +209,7 @@ pub fn write_body(
 /// holds its constants inline or as placeholders.
 pub fn write_expr(w: &mut VlqWriter, expr: &Expr, cseg: bool) -> Result<(), WriteError> {
     let _ = cseg;
-    write_expr_inner(w, expr, None)
+    write_expr_inner(w, expr, None, 3)
 }
 
 /// Serialize `expr`, extracting every `Expr::Const` into `sink` and writing a
@@ -155,7 +229,17 @@ pub fn write_expr_segregating(
     expr: &Expr,
     sink: &mut ConstantSink,
 ) -> Result<(), WriteError> {
-    write_expr_inner(w, expr, Some(sink))
+    write_expr_inner(w, expr, Some(sink), 3)
+}
+
+/// Serialize an expression with Scala's version-dependent constant Upcast rewrite.
+/// The unversioned writer preserves explicit casts, as tree version 3 does.
+pub fn write_expr_versioned(
+    w: &mut VlqWriter,
+    expr: &Expr,
+    tree_version: u8,
+) -> Result<(), WriteError> {
+    write_expr_inner(w, expr, None, tree_version)
 }
 
 /// The single recursive writer shared by [`write_expr`] (no sink) and
@@ -166,7 +250,22 @@ fn write_expr_inner(
     w: &mut VlqWriter,
     expr: &Expr,
     sink: Option<&mut ConstantSink>,
+    tree_version: u8,
 ) -> Result<(), WriteError> {
+    // The ambient version can also come from block activation when serializing
+    // registers/extensions.
+    let expr = serializable_expr(expr, tree_version);
+    let leaf;
+    let expr = match boolean_leaf(expr) {
+        Some(b) => {
+            leaf = Expr::Const {
+                tpe: SigmaType::SBoolean,
+                val: SigmaValue::Boolean(b),
+            };
+            &leaf
+        }
+        None => expr,
+    };
     match expr {
         Expr::Const { tpe, val } => match sink {
             // Segregation: append to the store, emit ConstPlaceholder (opcode
@@ -177,9 +276,19 @@ fn write_expr_inner(
                 w.put_u8(0x73);
                 w.put_u32(index);
             }
-            None => write_constant(w, tpe, val)?,
+            None => write_constant_versioned(w, tpe, val, tree_version)?,
         },
         Expr::Op(node) => {
+            // Check before building the compact Boolean copy as well.
+            match &node.payload {
+                Payload::ConcreteCollection { items, .. } => {
+                    collection_count(items.len())?;
+                }
+                Payload::BoolCollection { bits } => {
+                    collection_count(bits.len())?;
+                }
+                _ => {}
+            }
             if let Some(bits) = concrete_bool_collection(node) {
                 // Scala's `ConcreteCollectionSerializer` dispatches an
                 // all-boolean-*constant* collection to
@@ -192,10 +301,17 @@ fn write_expr_inner(
                 // never segregated — exactly like the Relation2 bool-pair above,
                 // and matching the oracle's single-entry constant table.
                 w.put_u8(0x85);
-                write_payload(w, 0x85, &Payload::BoolCollection { bits }, sink)?;
+                write_payload(
+                    w,
+                    0x85,
+                    &Payload::BoolCollection { bits },
+                    sink,
+                    tree_version,
+                )?;
             } else {
-                w.put_u8(node.opcode);
-                write_payload(w, node.opcode, &node.payload, sink)?;
+                let opcode = written_opcode(node);
+                w.put_u8(opcode);
+                write_payload(w, opcode, &node.payload, sink, tree_version)?;
             }
         }
         // `Expr::Unparsed` is a whole-tree body (the full original bytes,
@@ -211,37 +327,18 @@ fn write_expr_inner(
     Ok(())
 }
 
-/// Write a DIRECT Relation2 operand, suppressing the top-level
-/// `ConcreteCollection[Boolean]` → `0x85` compaction that [`write_expr_inner`]
-/// would otherwise apply (a leading `0x85` here is the reserved packed-pair
-/// grammar — see the `Payload::Two` Relation2 arm). Only the operand's OWN node
-/// is exempt; nested bool collections (e.g. under a `SizeOf`) recurse through
-/// [`write_expr_inner`] normally and still compact where legal.
-fn write_relation2_operand(
-    w: &mut VlqWriter,
-    expr: &Expr,
-    sink: Option<&mut ConstantSink>,
-) -> Result<(), WriteError> {
-    if let Expr::Op(node) = expr {
-        if node.opcode == 0x83 && concrete_bool_collection(node).is_some() {
-            w.put_u8(0x83);
-            return write_payload(w, 0x83, &node.payload, sink);
-        }
-    }
-    write_expr_inner(w, expr, sink)
-}
-
 fn write_payload(
     w: &mut VlqWriter,
     opcode: u8,
     payload: &Payload,
     mut sink: Option<&mut ConstantSink>,
+    tree_version: u8,
 ) -> Result<(), WriteError> {
     match payload {
         Payload::Zero => {}
 
         Payload::One(a) => {
-            write_expr_inner(w, a, sink.as_deref_mut())?;
+            write_expr_inner(w, a, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::Two(a, b) => {
@@ -252,35 +349,23 @@ fn write_payload(
                 // reader (opcode/parse.rs) decodes this back to the two Consts.
                 w.put_u8(0x85);
                 w.put_u8(u8::from(left) | (u8::from(right) << 1));
-            } else if matches!(opcode_pattern(opcode), Some(ArgPattern::Relation2)) {
-                // A Relation2 operand position reserves a leading `0x85` for the
-                // packed bool-PAIR form above (`Relation2Serializer.parse` reads
-                // it as `getBits(2)`), so a top-level `ConcreteCollection[Boolean]`
-                // operand must NOT be compacted to `0x85` here — it would be
-                // misread as two loose bools. Scala never reaches this shape (it
-                // lifts/folds an all-const bool `Coll` to a `Coll` Constant before
-                // a Relation2 sees it — `Coll(true,false) == Coll(true,false)`
-                // folds to `true`); our fold doesn't lift it yet (a D-C7 residual),
-                // so we keep the self-readable generic `0x83` form here.
-                write_relation2_operand(w, a, sink.as_deref_mut())?;
-                write_relation2_operand(w, b, sink.as_deref_mut())?;
             } else {
-                write_expr_inner(w, a, sink.as_deref_mut())?;
-                write_expr_inner(w, b, sink.as_deref_mut())?;
+                write_expr_inner(w, a, sink.as_deref_mut(), tree_version)?;
+                write_expr_inner(w, b, sink.as_deref_mut(), tree_version)?;
             }
         }
 
         Payload::Three(a, b, c) => {
-            write_expr_inner(w, a, sink.as_deref_mut())?;
-            write_expr_inner(w, b, sink.as_deref_mut())?;
-            write_expr_inner(w, c, sink.as_deref_mut())?;
+            write_expr_inner(w, a, sink.as_deref_mut(), tree_version)?;
+            write_expr_inner(w, b, sink.as_deref_mut(), tree_version)?;
+            write_expr_inner(w, c, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::Four(a, b, c, d) => {
-            write_expr_inner(w, a, sink.as_deref_mut())?;
-            write_expr_inner(w, b, sink.as_deref_mut())?;
-            write_expr_inner(w, c, sink.as_deref_mut())?;
-            write_expr_inner(w, d, sink.as_deref_mut())?;
+            write_expr_inner(w, a, sink.as_deref_mut(), tree_version)?;
+            write_expr_inner(w, b, sink.as_deref_mut(), tree_version)?;
+            write_expr_inner(w, c, sink.as_deref_mut(), tree_version)?;
+            write_expr_inner(w, d, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::ValUse { id } => {
@@ -291,7 +376,7 @@ fn write_payload(
             w.put_u32(*index);
         }
 
-        Payload::TaggedVar { id, .. } => {
+        Payload::TaggedVar { id, tpe } => {
             // 1-byte write to mirror Scala TaggedVariableSerializer.scala:12
             // (`w.put(varId)`). For the round-trip to be byte-faithful
             // with our `id: u32` field that sign-extends on read, we
@@ -306,13 +391,26 @@ fn write_payload(
                  valid ids are 0..=127 or 0xFFFF_FF80..=0xFFFF_FFFF"
             );
             w.put_u8(as_byte);
-            // Type is never written (see parse comment above).
+            // TaggedVariableSerializer.serialize always writes the type.
+            let tpe = tpe.as_ref().ok_or_else(|| {
+                WriteError::InvalidData("TaggedVar requires its type on the wire".into())
+            })?;
+            write_type_versioned(w, tpe, tree_version)?;
         }
 
         Payload::ValDef { id, rhs, .. } => {
             w.put_u32(*id);
             // Type is never written (see parse comment above).
-            write_expr_inner(w, rhs, sink.as_deref_mut())?;
+            write_expr_inner(w, rhs, sink.as_deref_mut(), tree_version)?;
+        }
+
+        Payload::FunDef {
+            id, tpe_args, rhs, ..
+        } if opcode == 0xD6 => {
+            // A FunDef without type arguments, written as the ValDef it is.
+            debug_assert!(tpe_args.is_empty());
+            w.put_u32(*id);
+            write_expr_inner(w, rhs, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::FunDef {
@@ -331,17 +429,17 @@ fn write_payload(
             );
             w.put_u8(tpe_args.len() as u8);
             for t in tpe_args {
-                crate::sigma_type::write_type(w, t)?;
+                write_type_versioned(w, t, tree_version)?;
             }
-            write_expr_inner(w, rhs, sink.as_deref_mut())?;
+            write_expr_inner(w, rhs, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::BlockValue { items, result } => {
             w.put_u32(items.len() as u32);
             for item in items {
-                write_expr_inner(w, item, sink.as_deref_mut())?;
+                write_expr_inner(w, item, sink.as_deref_mut(), tree_version)?;
             }
-            write_expr_inner(w, result, sink.as_deref_mut())?;
+            write_expr_inner(w, result, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::FuncValue { args, body } => {
@@ -349,9 +447,9 @@ fn write_payload(
             for (id, tpe) in args {
                 w.put_u32(*id);
                 let t = tpe.as_ref().expect("FuncValue arg always has type");
-                write_type(w, t)?;
+                write_type_versioned(w, t, tree_version)?;
             }
-            write_expr_inner(w, body, sink.as_deref_mut())?;
+            write_expr_inner(w, body, sink.as_deref_mut(), tree_version)?;
         }
 
         Payload::MethodCall {
@@ -363,7 +461,7 @@ fn write_payload(
         } => {
             w.put_u8(*type_id);
             w.put_u8(*method_id);
-            write_expr_inner(w, obj, sink.as_deref_mut())?;
+            write_expr_inner(w, obj, sink.as_deref_mut(), tree_version)?;
             // MethodCall (0xDC) writes arg count + args; PropertyCall
             // (0xDB) writes neither. BOTH then write the v6 explicit
             // type-args block for methods whose
@@ -374,7 +472,7 @@ fn write_payload(
             if opcode != 0xDB {
                 w.put_u32(args.len() as u32);
                 for arg in args {
-                    write_expr_inner(w, arg, sink.as_deref_mut())?;
+                    write_expr_inner(w, arg, sink.as_deref_mut(), tree_version)?;
                 }
             }
             // Round-trip the explicit type args the parser captured.
@@ -382,20 +480,20 @@ fn write_payload(
             // `method_explicit_type_args_count` (0 for almost everything,
             // 1 for the v6 methods declaring `Seq(tT)`); zero writes zero.
             for t in type_args {
-                crate::sigma_type::write_type(w, t)?;
+                write_type_versioned(w, t, tree_version)?;
             }
         }
 
         Payload::ConcreteCollection { elem_type, items } => {
-            w.put_u16(items.len() as u16);
-            write_type(w, elem_type)?;
+            w.put_u16(collection_count(items.len())?);
+            write_type_versioned(w, elem_type, tree_version)?;
             for item in items {
-                write_expr_inner(w, item, sink.as_deref_mut())?;
+                write_expr_inner(w, item, sink.as_deref_mut(), tree_version)?;
             }
         }
 
         Payload::BoolCollection { bits } => {
-            w.put_u16(bits.len() as u16);
+            w.put_u16(collection_count(bits.len())?);
             let n_bytes = bits.len().div_ceil(8);
             let mut packed = vec![0u8; n_bytes];
             for (i, &bit) in bits.iter().enumerate() {
@@ -421,29 +519,29 @@ fn write_payload(
             );
             w.put_u8(items.len() as u8);
             for item in items {
-                write_expr_inner(w, item, sink.as_deref_mut())?;
+                write_expr_inner(w, item, sink.as_deref_mut(), tree_version)?;
             }
         }
 
         Payload::SelectField { input, field_idx } => {
-            write_expr_inner(w, input, sink.as_deref_mut())?;
+            write_expr_inner(w, input, sink.as_deref_mut(), tree_version)?;
             w.put_u8(*field_idx);
         }
 
         Payload::ExtractRegisterAs { input, reg_id, tpe } => {
-            write_expr_inner(w, input, sink.as_deref_mut())?;
+            write_expr_inner(w, input, sink.as_deref_mut(), tree_version)?;
             w.put_u8(*reg_id);
-            write_type(w, tpe)?;
+            write_type_versioned(w, tpe, tree_version)?;
         }
 
         Payload::GetVar { var_id, tpe } => {
             w.put_u8(*var_id);
-            write_type(w, tpe)?;
+            write_type_versioned(w, tpe, tree_version)?;
         }
 
         Payload::DeserializeContext { id, tpe } => {
             // Scala: type first, then id
-            write_type(w, tpe)?;
+            write_type_versioned(w, tpe, tree_version)?;
             w.put_u8(*id);
         }
 
@@ -453,10 +551,10 @@ fn write_payload(
             default,
         } => {
             w.put_u8(*reg_id);
-            write_type(w, tpe)?;
+            write_type_versioned(w, tpe, tree_version)?;
             if let Some(d) = default {
                 w.put_u8(1);
-                write_expr_inner(w, d, sink.as_deref_mut())?;
+                write_expr_inner(w, d, sink.as_deref_mut(), tree_version)?;
             } else {
                 w.put_u8(0);
             }
@@ -468,12 +566,12 @@ fn write_payload(
             // VLQ is identical, so this preserves byte parity for real trees.
             w.put_u32(items.len() as u32);
             for item in items {
-                write_expr_inner(w, item, sink.as_deref_mut())?;
+                write_expr_inner(w, item, sink.as_deref_mut(), tree_version)?;
             }
         }
 
         Payload::NoneValue { tpe } => {
-            write_type(w, tpe)?;
+            write_type_versioned(w, tpe, tree_version)?;
         }
 
         Payload::ByIndex {
@@ -481,28 +579,80 @@ fn write_payload(
             index,
             default,
         } => {
-            write_expr_inner(w, input, sink.as_deref_mut())?;
-            write_expr_inner(w, index, sink.as_deref_mut())?;
+            write_expr_inner(w, input, sink.as_deref_mut(), tree_version)?;
+            write_expr_inner(w, index, sink.as_deref_mut(), tree_version)?;
             if let Some(d) = default {
                 w.put_u8(1);
-                write_expr_inner(w, d, sink.as_deref_mut())?;
+                write_expr_inner(w, d, sink.as_deref_mut(), tree_version)?;
             } else {
                 w.put_u8(0);
             }
         }
 
         Payload::NumericCast { input, tpe } => {
-            write_expr_inner(w, input, sink.as_deref_mut())?;
-            write_type(w, tpe)?;
+            write_expr_inner(w, input, sink.as_deref_mut(), tree_version)?;
+            write_type_versioned(w, tpe, tree_version)?;
         }
 
         Payload::FuncApply { func, args } => {
-            write_expr_inner(w, func, sink.as_deref_mut())?;
+            write_expr_inner(w, func, sink.as_deref_mut(), tree_version)?;
             w.put_u32(args.len() as u32);
             for arg in args {
-                write_expr_inner(w, arg, sink.as_deref_mut())?;
+                write_expr_inner(w, arg, sink.as_deref_mut(), tree_version)?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn collection_count_field_boundaries() {
+        assert_eq!(collection_count(u16::MAX as usize).unwrap(), u16::MAX);
+        assert!(collection_count(u16::MAX as usize + 1).is_err());
+    }
+
+    #[test]
+    fn public_writer_refuses_all_oversized_collection_forms() {
+        let count = u16::MAX as usize + 1;
+        let boolean = Expr::Const {
+            tpe: SigmaType::SBoolean,
+            val: SigmaValue::Boolean(true),
+        };
+        let integer = Expr::Const {
+            tpe: SigmaType::SInt,
+            val: SigmaValue::Int(1),
+        };
+        let payloads = [
+            (
+                0x85,
+                Payload::BoolCollection {
+                    bits: vec![true; count],
+                },
+            ),
+            (
+                0x83,
+                Payload::ConcreteCollection {
+                    elem_type: SigmaType::SBoolean,
+                    items: vec![boolean; count],
+                },
+            ),
+            (
+                0x83,
+                Payload::ConcreteCollection {
+                    elem_type: SigmaType::SInt,
+                    items: vec![integer; count],
+                },
+            ),
+        ];
+        for (opcode, payload) in payloads {
+            let mut writer = VlqWriter::new();
+            let expression = Expr::Op(IrNode { opcode, payload });
+            assert!(write_expr(&mut writer, &expression, false).is_err());
+            assert!(writer.result().is_empty(), "no narrowed root count emitted");
+        }
+    }
 }

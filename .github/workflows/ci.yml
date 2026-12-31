@@ -24,7 +24,8 @@ jobs:
           toolchain: 1.98.1
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # the whole workspace, vendored codec included, unoptimised (.cargo/config.toml gives its deep tests the stack they need)
+      # the whole workspace, vendored codec included, unoptimised but for the codec's serializer, which is built as
+      # upstream builds it (Cargo.toml); .cargo/config.toml gives its deep tests the stack they need
       # the tachys crates are formatted with rustfmt (the vendored codec is not ours to format): quick, so it goes first
       - run: cargo fmt --check -p tachys -p tachys-verify -p tachys-net -p tachys-c
       # all of it is run whatever fails, but for four of the vendored codec's tests that go by the clock and fail on a
@@ -55,7 +56,9 @@ jobs:
         with:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --locked -p tachys -p tachys-verify -p tachys-net -p tachys-c --all-targets
+      # the program and the libraries, not their tests: the tests are held to the vendored codec, which wants a newer
+      # Rust than this (its redb wants 1.90; the codec is tried on the 1.98.1 above)
+      - run: cargo check --locked -p tachys -p tachys-verify -p tachys-net -p tachys-c
 
   # the app must compile and pack, and read the core's answers as its tests say. The APK built here has no core in it
   # (android/build-core.sh needs the NDK); the tests call the core built for this machine, through the JNI entry the phone uses

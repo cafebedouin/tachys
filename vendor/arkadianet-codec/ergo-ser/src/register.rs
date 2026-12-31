@@ -1,10 +1,10 @@
-use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::reader::{ConstantStore, ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::WriteError;
-use crate::opcode::{parse_expr, write_expr, Expr, IrNode, Payload};
+use crate::opcode::{write_expr_versioned, Expr, IrNode, Payload};
 use crate::sigma_type::SigmaType;
-use crate::sigma_value::{read_constant, write_constant, CollValue, SigmaValue};
+use crate::sigma_value::{write_constant_versioned, CollValue, SigmaValue};
 
 /// Non-mandatory register identifier (R4 through R9). The discriminant
 /// is the slot index inside [`AdditionalRegisters`] — `R4 == 0`,
@@ -72,6 +72,15 @@ impl AdditionalRegisters {
 /// matching the Scala node's `ValueSerializer` encoding. All other values
 /// are written as plain Constants (type code + value data).
 pub fn write_registers(w: &mut VlqWriter, regs: &AdditionalRegisters) -> Result<(), WriteError> {
+    write_registers_versioned(w, regs, 3)
+}
+
+/// Serialize registers under the ambient Scala ErgoTree version.
+pub fn write_registers_versioned(
+    w: &mut VlqWriter,
+    regs: &AdditionalRegisters,
+    version: u8,
+) -> Result<(), WriteError> {
     // Mirrors the read-side strict cap: AdditionalRegisters holds at
     // most R4..R9 (6 entries); the read path rejects any count > 6.
     // A programmer constructing an out-of-spec block would otherwise
@@ -84,7 +93,7 @@ pub fn write_registers(w: &mut VlqWriter, regs: &AdditionalRegisters) -> Result<
     }
     w.put_u8(regs.registers.len() as u8);
     for reg in &regs.registers {
-        write_register_value(w, &reg.tpe, &reg.value)?;
+        write_register_value(w, &reg.tpe, &reg.value, version)?;
     }
     Ok(())
 }
@@ -93,6 +102,7 @@ fn write_register_value(
     w: &mut VlqWriter,
     tpe: &SigmaType,
     val: &SigmaValue,
+    version: u8,
 ) -> Result<(), WriteError> {
     if matches!(
         (tpe, val),
@@ -106,9 +116,9 @@ fn write_register_value(
         // opcode. Both must round-trip in that form — the box id is a hash
         // of these bytes.
         let expr = register_value_to_expr(tpe, val)?;
-        write_expr(w, &expr, false)
+        write_expr_versioned(w, &expr, version)
     } else {
-        write_constant(w, tpe, val)
+        write_constant_versioned(w, tpe, val, version)
     }
 }
 
@@ -121,13 +131,18 @@ fn write_register_value(
 /// inline collections.
 pub fn read_registers(r: &mut VlqReader) -> Result<AdditionalRegisters, ReadError> {
     let count = r.get_u8()? as usize;
-    if count > 6 {
-        return Err(ReadError::InvalidData(format!(
-            "register count {count} exceeds maximum 6 (R4-R9)"
-        )));
-    }
-    let mut registers = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut registers = Vec::with_capacity(count.min(6));
+    for i in 0..count {
+        // Scala looks each register id up inside the loop,
+        // `ErgoBox.nonMandatoryRegisters(iReg)` (ErgoBoxCandidate.scala:229-230),
+        // so a seventh register throws `ArrayIndexOutOfBoundsException` only
+        // after the first six are read: an error among them comes first, and
+        // the overflow itself is a hard reject.
+        if i >= 6 {
+            return Err(ReadError::HardReject(format!(
+                "register count {count} exceeds maximum 6 (R4-R9)"
+            )));
+        }
         let (tpe, value) = read_register_value(r)?;
         // Scala `CheckV6Type` (rule 1019, ValidationRules.scala:165-186): a
         // register value's type must not contain a v6.0-only type — SOption,
@@ -135,10 +150,13 @@ pub fn read_registers(r: &mut VlqReader) -> Result<AdditionalRegisters, ReadErro
         // STuple/SColl). Version-INDEPENDENT (the JVM rejects at all ErgoTree
         // versions; the check is unconditional, not gated on isV6).
         if type_has_v6_only_type(&tpe) {
-            return Err(ReadError::InvalidData(format!(
-                "register type {tpe:?} contains a v6 type (Option / Header / \
-                 UnsignedBigInt) — rule 1019 CheckV6Type"
-            )));
+            return Err(ReadError::SigmaValidation {
+                rule_id: 1019,
+                // Scala carries one SType here, never the method-pair shape
+                // required by CheckV6Type's ChangedRule override.
+                args: vec![],
+                message: format!("register type {tpe:?} contains a v6 type (Option / Header / UnsignedBigInt) — rule 1019 CheckV6Type"),
+            });
         }
         registers.push(RegisterValue { tpe, value });
     }
@@ -157,33 +175,63 @@ pub fn read_registers(r: &mut VlqReader) -> Result<AdditionalRegisters, ReadErro
 /// single Scala rule covers both surfaces (see `ContextExtension.parse`,
 /// which calls `CheckV6Type(v)` on every entry at parse).
 pub(crate) fn type_has_v6_only_type(tpe: &SigmaType) -> bool {
-    match tpe {
-        SigmaType::SOption(_) | SigmaType::SHeader | SigmaType::SUnsignedBigInt => true,
-        SigmaType::STuple(items) => items.iter().any(type_has_v6_only_type),
-        SigmaType::SColl(elem) => type_has_v6_only_type(elem),
-        _ => false,
-    }
+    tpe.has_v6_only_type()
+}
+
+/// The script version an expression in a register reads under.
+pub(crate) fn expression_version(r: &VlqReader) -> u8 {
+    r.ergo_tree_version()
+        .or(r.activated_script_version())
+        .unwrap_or(1)
 }
 
 /// Read a single register value. Handles both plain Constants (type <= 0x70)
 /// and expression opcodes (> 0x70) like CreateTuple.
-fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, SigmaValue), ReadError> {
+pub(crate) fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, SigmaValue), ReadError> {
+    if r.depth_floor() >= crate::opcode::MAX_EXPR_DEPTH {
+        return Err(ReadError::DepthLimitExceeded {
+            max: crate::opcode::MAX_EXPR_DEPTH,
+        });
+    }
     let first = r.peek_u8()?;
     if first <= 0x70 {
         // Plain constant: type code + value data
-        read_constant(r)
+        // Scala calls r.getValue(), adding a ValueSerializer level before
+        // ConstantSerializer/DataSerializer. Keep the constant-specific version
+        // gates here; parse_expr's inline-tree gates do not apply to registers.
+        crate::sigma_value::read_constant_as_expr(r)
     } else {
         // Expression opcode — parse the full expression and extract type + value.
-        // Register bytes carry no tree header, so pass `tree_version=0`.
-        // The version does not affect method-call parsing: explicit
-        // type-args reads are keyed on `(type_id, method_id)` alone, so
-        // a v6 MethodCall here consumes its full wire shape without
-        // desyncing the stream. `expr_to_register_value` below then
-        // accepts only evaluated forms (Const, CreateTuple,
-        // ConcreteCollection), so a method-call register value is a
-        // typed error, not a mis-parse.
-        let expr = parse_expr(r, 0, 0)?;
-        expr_to_register_value(&expr)
+        // Headerless values use Scala's ambient VersionContext, including
+        // MethodCall's v3 nonempty-args assert and numeric builder upcasts.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/MethodCallSerializer.scala
+        let version = expression_version(r);
+        // Outside any tree, sigma-state's reader holds an empty constant store
+        // (`SigmaSerializer.startReader`, `ErgoTransactionSerializer.parse`),
+        // so a placeholder there throws ArrayIndexOutOfBoundsException. Model
+        // it as a store of no constants for this value only; a store a script
+        // kept unparsed inside the value leaves stays for the rest of the parse.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/SigmaSerializer.scala#L22-L34
+        let outside_tree = r.constant_store().is_none();
+        if outside_tree {
+            r.replace_constant_store(Some(ConstantStore::Own(0)));
+        }
+        let parsed = crate::opcode::parse_value_expr(r, version);
+        if outside_tree && r.constant_store() == Some(&ConstantStore::Own(0)) {
+            r.replace_constant_store(None);
+        }
+        let (expr, value_types) = parsed?;
+        // A placeholder inside the value takes its type from the constant
+        // store current where it is read (`ConstantPlaceholderSerializer.parse`):
+        // the enclosing script's, or one a script kept unparsed earlier in the
+        // value left behind. The parser types it there; the store left at the
+        // end serves only an item the parser could not type precisely.
+        let store = r.constant_store().cloned();
+        expr_to_register_value(
+            &expr,
+            &value_types,
+            crate::ergo_tree::stored_constants(store.as_ref()),
+        )
     }
 }
 
@@ -214,9 +262,17 @@ pub fn split_register_bytes(register_bytes: &[u8]) -> Result<Vec<Vec<u8>>, ReadE
 
 /// Extract (SigmaType, SigmaValue) from a parsed expression.
 ///
-/// Registers store evaluated values, so only a limited set of expression forms
-/// are valid: Constants, Tuples (CreateTuple), and ConcreteCollections.
-fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadError> {
+/// The outer node must be an EvaluatedValue. Tuple and collection children
+/// retain their expressions; the reader does not force the node's lazy `.value`.
+///
+/// `parsed` holds the types the parser gave the value and its items
+/// ([`crate::opcode::ValueTypes`]); `constants` is the store left at the end
+/// of the value, used only for an item the parser could not type precisely.
+fn expr_to_register_value(
+    expr: &Expr,
+    parsed: &crate::opcode::ValueTypes,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Result<(SigmaType, SigmaValue), ReadError> {
     match expr {
         Expr::Const { tpe, val } => Ok((tpe.clone(), val.clone())),
         // `Tuple` (0x86 CreateTuple). Type = STuple of the item types
@@ -237,13 +293,14 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
         }) => {
             let mut types = Vec::with_capacity(items.len());
             let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                let (t, v) = expr_to_register_value(item)?;
+            for (i, item) in items.iter().enumerate() {
+                let (t, v) =
+                    stored_child_value(item, item_types(parsed, items.len(), i), constants)?;
                 types.push(t);
                 values.push(v);
             }
             Ok((
-                SigmaType::STuple(types),
+                SigmaType::STuple(types.into()),
                 SigmaValue::Coll(CollValue::Values(values)),
             ))
         }
@@ -256,12 +313,13 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
             // `SigmaValue::Coll`) so the `0x83` wire form re-serializes
             // unchanged — the box id hashes these bytes.
             let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                let (_, v) = expr_to_register_value(item)?;
+            for (i, item) in items.iter().enumerate() {
+                let (_, v) =
+                    stored_child_value(item, item_types(parsed, items.len(), i), constants)?;
                 values.push(v);
             }
             Ok((
-                SigmaType::SColl(Box::new(elem_type.clone())),
+                SigmaType::coll(elem_type.clone()),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(elem_type.clone()),
                     items: values,
@@ -277,7 +335,7 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
             opcode: 0x85,
             payload: Payload::BoolCollection { bits },
         }) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+            SigmaType::coll(SigmaType::SBoolean),
             SigmaValue::ConcreteCollection {
                 elem_type: Box::new(SigmaType::SBoolean),
                 items: bits.iter().map(|b| SigmaValue::Boolean(*b)).collect(),
@@ -310,7 +368,9 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
             opcode: 0x82,
             payload: Payload::Zero,
         }) => Ok((SigmaType::SGroupElement, SigmaValue::GroupGenerator)),
-        Expr::Op(node) => Err(ReadError::InvalidData(format!(
+        // Any other node fails the reader's cast to `EvaluatedValue`, a direct
+        // `ClassCastException`.
+        Expr::Op(node) => Err(ReadError::ClassCast(format!(
             "unsupported expression opcode 0x{:02X} in register value",
             node.opcode
         ))),
@@ -322,9 +382,27 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
     }
 }
 
+/// The expression a register value is written as: a constant, or the node
+/// `ValueSerializer` keeps for it (`CreateTuple`, `ConcreteCollection`,
+/// `GroupGenerator`, or a stored expression).
+pub fn register_expr(reg: &RegisterValue) -> Result<Expr, WriteError> {
+    match (&reg.tpe, &reg.value) {
+        (SigmaType::STuple(_), SigmaValue::Coll(CollValue::Values(_)))
+        | (SigmaType::SGroupElement, SigmaValue::GroupGenerator)
+        | (_, SigmaValue::ConcreteCollection { .. }) => {
+            register_value_to_expr(&reg.tpe, &reg.value)
+        }
+        _ => Ok(Expr::Const {
+            tpe: reg.tpe.clone(),
+            val: reg.value.clone(),
+        }),
+    }
+}
+
 /// Convert a typed register value back to an expression for serialization.
 fn register_value_to_expr(tpe: &SigmaType, val: &SigmaValue) -> Result<Expr, WriteError> {
     match (tpe, val) {
+        (_, SigmaValue::Unevaluated(expr)) => Ok(expr.as_ref().clone()),
         // `GroupGenerator` goes back out as its bare opcode, never as a
         // group-element constant — see `expr_to_register_value`.
         (SigmaType::SGroupElement, SigmaValue::GroupGenerator) => Ok(Expr::Op(IrNode {
@@ -353,7 +431,9 @@ fn register_value_to_expr(tpe: &SigmaType, val: &SigmaValue) -> Result<Expr, Wri
                      declared register type {tpe:?}"
                 )));
             }
-            if matches!(elem_type.as_ref(), SigmaType::SBoolean) {
+            if matches!(elem_type.as_ref(), SigmaType::SBoolean)
+                && items.iter().all(|v| matches!(v, SigmaValue::Boolean(_)))
+            {
                 let bits = items
                     .iter()
                     .map(|v| match v {
@@ -400,6 +480,58 @@ fn register_value_to_expr(tpe: &SigmaType, val: &SigmaValue) -> Result<Expr, Wri
             tpe: tpe.clone(),
             val: val.clone(),
         }),
+    }
+}
+
+/// Scala 6.0.7 casts ONLY the outer ValueSerializer result to EvaluatedValue.
+/// Tuple/ConcreteCollection `.value` lazily casts their children; Height,
+/// Upcast and FuncValue children therefore parse but fail on materialization.
+/// They are never evaluated and incur no opcode costs on that path.
+/// Sources (tag v6.0.7):
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L805-L900>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L229-L233>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/interpreter/ContextExtension.scala#L61-L63>
+///
+/// A child's type is the one the parser gave it where precise, as sigma-state
+/// keeps each node's `tpe` from its parse; otherwise it is inferred again
+/// against `constants`.
+fn stored_child_value(
+    expr: &Expr,
+    parsed: &crate::opcode::ValueTypes,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Result<(SigmaType, SigmaValue), ReadError> {
+    if let Ok(value) = expr_to_register_value(expr, parsed, constants) {
+        return Ok(value);
+    }
+    let tpe = match (&parsed.tpe, &parsed.generic) {
+        (Some(tpe), _) => tpe.clone(),
+        // The type sigma-state's node keeps. Rule 1019 is all that judges it.
+        (None, Some(generic)) => generic.clone(),
+        // Rule 1019 refuses the value.
+        (None, None) if parsed.failed.is_some() => SigmaType::NoType,
+        (None, None) => {
+            crate::ergo_tree::determinable_root_type_of(expr, constants).unwrap_or(SigmaType::SAny)
+        }
+    };
+    Ok((tpe, SigmaValue::Unevaluated(Box::new(expr.clone()))))
+}
+
+/// The parser's types for item `i` of a node with `len` items: empty (no
+/// precise type) when the parse recorded none for it.
+fn item_types(
+    parsed: &crate::opcode::ValueTypes,
+    len: usize,
+    i: usize,
+) -> &crate::opcode::ValueTypes {
+    static NONE: crate::opcode::ValueTypes = crate::opcode::ValueTypes {
+        tpe: None,
+        generic: None,
+        failed: None,
+        items: Vec::new(),
+    };
+    match parsed.items.get(i) {
+        Some(item) if parsed.items.len() == len => item,
+        _ => &NONE,
     }
 }
 
@@ -456,7 +588,7 @@ mod tests {
         // guard rejects only a genuine mismatch.
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+                tpe: SigmaType::coll(SigmaType::SInt),
                 value: SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SInt),
                     items: vec![SigmaValue::Int(1), SigmaValue::Int(2)],
@@ -531,7 +663,7 @@ mod tests {
                     value: SigmaValue::Short(4),
                 },
                 RegisterValue {
-                    tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    tpe: SigmaType::coll(SigmaType::SByte),
                     value: SigmaValue::Coll(crate::sigma_value::CollValue::Bytes(vec![0xDE, 0xAD])),
                 },
             ],
@@ -573,8 +705,8 @@ mod tests {
     fn tuple_register_roundtrip() {
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte]),
-                value: SigmaValue::Tuple(vec![SigmaValue::Byte(102), SigmaValue::Byte(99)]),
+                tpe: SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte]),
+                value: SigmaValue::Tuple(vec![SigmaValue::Byte(102), SigmaValue::Byte(99)].into()),
             }],
         };
         let decoded = roundtrip(&regs);
@@ -602,8 +734,10 @@ mod tests {
                     value: SigmaValue::Long(50),
                 },
                 RegisterValue {
-                    tpe: SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte]),
-                    value: SigmaValue::Tuple(vec![SigmaValue::Byte(102), SigmaValue::Byte(99)]),
+                    tpe: SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte]),
+                    value: SigmaValue::Tuple(
+                        vec![SigmaValue::Byte(102), SigmaValue::Byte(99)].into(),
+                    ),
                 },
             ],
         };
@@ -615,13 +749,36 @@ mod tests {
 
     #[test]
     fn error_count_exceeds_six() {
-        // Craft bytes where count = 7.
-        let data = [0x07u8, 0x04, 0x02]; // count=7, then garbage
+        // count = 7, then seven Int(1) registers: the first six parse, and the
+        // seventh id lookup throws Scala's ArrayIndexOutOfBoundsException, a
+        // hard reject.
+        let mut data = vec![0x07u8];
+        for _ in 0..7 {
+            data.extend_from_slice(&[0x04, 0x02]);
+        }
         let mut r = VlqReader::new(&data);
         let err = read_registers(&mut r).unwrap_err();
         assert!(
-            matches!(err, ReadError::InvalidData(_)),
-            "expected InvalidData for count > 6, got: {err:?}"
+            matches!(err, ReadError::HardReject(_)),
+            "expected HardReject for count > 6, got: {err:?}"
+        );
+        assert_eq!(
+            r.position(),
+            13,
+            "the six registers before the overflow are read"
+        );
+    }
+
+    #[test]
+    fn error_in_first_six_registers_comes_before_the_count_overflow() {
+        // count = 7 with R4 = Option[Int] Some(1): rule 1019 (a
+        // ValidationException) fires on R4 before the seventh id is looked up.
+        let data = [0x07u8, 0x28, 0x01, 0x02];
+        let mut r = VlqReader::new(&data);
+        let err = read_registers(&mut r).unwrap_err();
+        assert!(
+            matches!(err, ReadError::SigmaValidation { rule_id: 1019, .. }),
+            "got: {err:?}"
         );
     }
 
@@ -661,7 +818,7 @@ mod tests {
         // whose serialized bytes silently disagreed with its declared type.
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+                tpe: SigmaType::coll(SigmaType::SInt),
                 value: SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true)],
@@ -706,22 +863,22 @@ mod tests {
     fn v6_type_check_recurses_tuple_and_coll() {
         use SigmaType::*;
         // Direct v6 types.
-        assert!(type_has_v6_only_type(&SOption(Box::new(SInt))));
+        assert!(type_has_v6_only_type(&SigmaType::option(SInt)));
         assert!(type_has_v6_only_type(&SHeader));
         assert!(type_has_v6_only_type(&SUnsignedBigInt));
         // Nested inside Tuple / Coll (any depth).
-        assert!(type_has_v6_only_type(&STuple(vec![
+        assert!(type_has_v6_only_type(&SigmaType::tuple(vec![
             SInt,
-            SOption(Box::new(SByte))
+            SigmaType::option(SByte)
         ])));
-        assert!(type_has_v6_only_type(&SColl(Box::new(SUnsignedBigInt))));
-        assert!(type_has_v6_only_type(&SColl(Box::new(STuple(vec![
-            SByte, SHeader
-        ])))));
+        assert!(type_has_v6_only_type(&SigmaType::coll(SUnsignedBigInt)));
+        assert!(type_has_v6_only_type(&SigmaType::coll(SigmaType::tuple(
+            vec![SByte, SHeader]
+        ))));
         // Non-v6 types pass.
         assert!(!type_has_v6_only_type(&SInt));
-        assert!(!type_has_v6_only_type(&STuple(vec![SInt, SByte])));
-        assert!(!type_has_v6_only_type(&SColl(Box::new(SByte))));
+        assert!(!type_has_v6_only_type(&SigmaType::tuple(vec![SInt, SByte])));
+        assert!(!type_has_v6_only_type(&SigmaType::coll(SByte)));
     }
 
     #[test]
@@ -729,7 +886,7 @@ mod tests {
         // SANTA: Rule1019_check_v6_type (box R4 = Option[Int] -> errored).
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+                tpe: SigmaType::option(SigmaType::SInt),
                 value: SigmaValue::Opt(Some(Box::new(SigmaValue::Int(5)))),
             }],
         };
@@ -739,7 +896,7 @@ mod tests {
         let mut r = VlqReader::new(&bytes);
         let err = read_registers(&mut r).expect_err("Option register must be rejected (rule 1019)");
         assert!(
-            matches!(&err, ReadError::InvalidData(m) if m.contains("1019")),
+            matches!(&err, ReadError::SigmaValidation { rule_id: 1019, .. }),
             "expected rule-1019 error, got {err:?}",
         );
     }
@@ -945,7 +1102,7 @@ mod tests {
         assert_eq!(
             decode("850201"),
             RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+                tpe: SigmaType::coll(SigmaType::SBoolean),
                 value: SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true), SigmaValue::Boolean(false)],
@@ -982,7 +1139,7 @@ mod tests {
         let reg = &decoded.registers[0];
         assert_eq!(
             reg.tpe,
-            SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte])
+            SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte])
         );
         // A `CreateTuple` NODE decodes to Scala's `Tuple.value` -- a `Coll` of
         // the item values, not a `Tuple2` -- which is what distinguishes it

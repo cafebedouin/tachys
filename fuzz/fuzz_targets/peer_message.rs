@@ -23,6 +23,12 @@ fuzz_target!(|data: &[u8]| {
                 wire::deserialize_modifiers(body),
                 vm::deserialize_modifiers(body),
             );
+            // a kind the vendored codec does not know it refuses, where the reference node takes any byte for the
+            // kind, as the wallet's reader does: there is nothing to hold ours to
+            if body.first().is_some_and(|kind| ![101, 102, 104, 108, 2].contains(kind)) {
+                assert!(theirs.is_err());
+                return;
+            }
             assert_eq!(
                 ours.as_ref().ok().map(|d| (d.type_id, &d.modifiers)),
                 theirs.as_ref().ok().map(|d| (d.type_id, &d.modifiers))

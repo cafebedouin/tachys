@@ -2,6 +2,11 @@ use crate::vlq::{self, VlqError};
 use crate::zigzag;
 
 /// Deserialization reader consuming bytes using Scorex VLQ encoding.
+///
+/// The box readers share one parsed script between boxes whose readers agree
+/// on the fields a script parse depends on (`ergo-ser`, `ergo_box::script`).
+/// A new field that changes how a script parses, or that a parse changes,
+/// must be accounted for there.
 pub struct VlqReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -13,6 +18,18 @@ pub struct VlqReader<'a> {
     /// Set only for scoped sub-parses (e.g. an SBox candidate body bounded to
     /// `start + MaxBoxSize`); leaves all other parsing unaffected.
     position_limit: Option<usize>,
+    /// Depth already consumed by ENCLOSING nested-value parses, i.e. the base
+    /// the current expression's 0-based depth counts from. Mirrors Scala's
+    /// `CoreByteReader.lvl`, which lives on the READER and is therefore shared
+    /// across every serializer that parse reaches through the same reader —
+    /// including an `SBox` constant whose box carries another ErgoTree, whose
+    /// body can carry another `SBox` constant (`DataSerializer` SBox ->
+    /// `ErgoBoxCandidate.parse` -> `ErgoTreeSerializer.deserializeErgoTree(r, _)`
+    /// -> `ValueSerializer.deserialize(r)`, all on ONE reader). Without this
+    /// base, each nested box would restart the `MaxTreeDepth` budget at 0 and
+    /// the box<->tree cycle would recurse until the native stack overflowed.
+    /// Saved and restored around a scoped sub-parse like `position_limit`.
+    nesting_depth_base: usize,
     /// Sideband: every group-element encoding (raw 33 bytes) seen during the
     /// parse. Crypto-free — just bytes. The Scala reference curve-checks each
     /// group element while deserializing; this crate is crypto-free, so the
@@ -32,7 +49,21 @@ pub struct VlqReader<'a> {
     /// exactly the group elements Scala curve-checked before it wrapped a size-delimited
     /// tree as `UnparsedErgoTree` — the points AFTER that method are never reached by
     /// Scala and must not be curve-checked here.
-    unresolved_method_checkpoint: Option<usize>,
+    unresolved_method_checkpoint: Option<UnresolvedMethodCheckpoint>,
+    /// Shadow of Scala's `CoreByteReader.lvl` as it moves, not as it is
+    /// bounded: one level per `ValueSerializer.deserialize`,
+    /// `CoreDataSerializer.deserialize` (or `DataSerializer`'s `SBox` /
+    /// `SHeader` arm) and `SigmaBoolean` parse entered, given back only when
+    /// that frame returns normally. A frame a `ValidationException` unwinds
+    /// never gives its level back, so a size-delimited tree that degrades
+    /// leaves the levels open at the throw on the reader. Only differences of
+    /// this count are meaningful; see [`enter_level`](Self::enter_level).
+    scala_level: usize,
+    /// Levels left open by degraded trees earlier on this reader. Scala's
+    /// depth bound counts them for every later read, so every depth check
+    /// adds them to its own depth. See
+    /// [`leaked_levels`](Self::leaked_levels).
+    leaked_levels: usize,
     /// The ErgoTree header version of the body currently being parsed, or `None`
     /// for a headerless context (register / context-var values, which deserialize
     /// under the activated version, not a tree-header version). Read by the type
@@ -41,19 +72,25 @@ pub struct VlqReader<'a> {
     /// by `isV3OrLaterErgoTreeVersion`. Set by the ErgoTree body parser around the
     /// body (and segregated constants); `None` defaults to the v6/activated set.
     ergo_tree_version: Option<u8>,
-    /// Optional override for the version that gates V6-EMBEDDABLE TYPE CODES
-    /// (`SUnsignedBigInt` = code 9, …) — the ACTIVATED version, per Scala
-    /// `TypeSerializer.getEmbeddableType` selecting `embeddableV5`/`embeddableV6`
-    /// by `VersionContext.current.isV6Activated` (the ACTIVATED version, NOT the
-    /// tree header). When `Some(v)`, the type decoder gates embeddable codes on
-    /// `v` instead of the header version [`ergo_tree_version`](Self::ergo_tree_version).
-    ///
-    /// `None` (the default) preserves the header-version gating every consensus
-    /// caller uses — this knob is BYTE-INERT for them. It is set ONLY by the
-    /// ergo-compiler post-write self-check (`read_ergo_tree_with_activated_version`),
-    /// which emits a header-v0 tree but must accept the V6 type codes a
-    /// `tree_version >= 3` (V6-activated) compile legitimately produces and Scala
-    /// re-parses on a V6-activated network. See that function's docs.
+    /// Scala's `SigmaByteReader.constantStore` while an ErgoTree body is
+    /// read: the store a `ConstantPlaceholder` takes its type and index bound
+    /// from. `None` outside any tree body. See [`ConstantStore`].
+    constant_store: Option<ConstantStore>,
+    /// Variable ids bound so far on this logical reader, mirroring Scala's
+    /// per-reader `valDefTypeStore`, which is never reset: a binding in one
+    /// tree stays visible to every later tree on the same reader. `None`
+    /// means the reader may be partway through a Scala reader whose earlier
+    /// bindings it never saw, so absence proves nothing.
+    val_bindings: Option<std::collections::BTreeSet<u32>>,
+    /// The type each binding on this reader was given, as Scala's
+    /// `valDefTypeStore` holds it: the last write for each id wins. Kept
+    /// whether or not [`val_bindings`](Self::val_bindings) is tracked, and
+    /// held for the parser, which knows the type (see [`BindingTypes`]).
+    binding_types: Option<BindingTypes>,
+    /// Low-level override for embeddable type-table membership. Ordinary trees
+    /// select the table from their header; headerless typed-expression contexts
+    /// may explicitly select another table. This does not certify whole-tree
+    /// acceptance. The public activated ErgoTree helper clears and restores it.
     embeddable_activated_version: Option<u8>,
     /// Trusted (already-validated) source: when `true`, the box-script ACCEPTANCE
     /// gates (ErgoTree version cap / size-bit / method-resolution / sigma-root) are
@@ -83,7 +120,63 @@ pub struct VlqReader<'a> {
     /// the block-transactions reader from the wire block version (header
     /// version >= 4 only, `BlockTransactionsSerializer.parse`), and the
     /// mempool / P2P transaction parse from the tip's activated version.
+    /// Stored as byte bits; activation comparisons must use `as i8` to match
+    /// Scala's signed `VersionContext` byte, including synthetic negatives.
     activated_script_version: Option<u8>,
+    strict_method_resolution: bool,
+    /// Whether an unresolved method only marks the
+    /// [`unresolved_method_checkpoint`](Self::unresolved_method_checkpoint)
+    /// rather than failing the read. Set only while the innermost tree being
+    /// read is size-delimited: Scala's `deserializeErgoTree` catches the
+    /// method-resolution `ValidationException` there and keeps the tree
+    /// unparsed. A tree without the size bit rethrows it as a
+    /// `SerializerException`, and outside any tree (a register or
+    /// context-extension value, a data value) nothing catches it.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L194-L215>
+    defers_unresolved_methods: bool,
+    /// Opt-in header byte ranges for codec diagnostics; absent in node readers.
+    header_spans: Option<Vec<(usize, usize)>>,
+    /// Trees kept unparsed (soft-fork wraps) so far on this reader, nested
+    /// ones included. See [`degraded_trees`](Self::degraded_trees).
+    degraded_trees: usize,
+    /// See [`left_store_reads`](Self::left_store_reads).
+    left_store_reads: usize,
+    /// See [`outer_binding_reads`](Self::outer_binding_reads).
+    outer_binding_reads: usize,
+    /// Scala's `SigmaByteReader.wasDeserialize`; see
+    /// [`was_deserialize`](Self::was_deserialize).
+    was_deserialize: bool,
+    /// Bindings recorded so far on this reader; see
+    /// [`binding_writes`](Self::binding_writes).
+    binding_writes: usize,
+}
+
+/// A [`VlqReader`]'s whole state at one point of its input, to return to with
+/// [`VlqReader::rewind`].
+#[derive(Debug, Clone)]
+pub struct ReaderMark {
+    pos: usize,
+    position_limit: Option<usize>,
+    nesting_depth_base: usize,
+    group_elements: usize,
+    unresolved_method_checkpoint: Option<UnresolvedMethodCheckpoint>,
+    scala_level: usize,
+    leaked_levels: usize,
+    ergo_tree_version: Option<u8>,
+    constant_store: Option<ConstantStore>,
+    val_bindings: Option<std::collections::BTreeSet<u32>>,
+    binding_types: Option<BindingTypes>,
+    embeddable_activated_version: Option<u8>,
+    trusted: bool,
+    activated_script_version: Option<u8>,
+    strict_method_resolution: bool,
+    defers_unresolved_methods: bool,
+    header_spans: Option<usize>,
+    degraded_trees: usize,
+    left_store_reads: usize,
+    outer_binding_reads: usize,
+    was_deserialize: bool,
+    binding_writes: usize,
 }
 
 /// Errors produced while decoding a Scorex-style byte stream.
@@ -96,10 +189,10 @@ pub enum ReadError {
     #[error("VLQ decoding error: {0}")]
     Vlq(#[from] VlqError),
     /// VLQ decoded successfully but the value does not fit in the
-    /// caller-requested integer width. Mirrors Scala's
-    /// `getUIntExact` / `getUShortExact` (`toIntExact` throws
-    /// `ArithmeticException`) and sigma-rust's
-    /// `u32::try_from(u64)` / `u16::try_from(u64)`.
+    /// caller-requested integer width. Mirrors Scala's range checks:
+    /// `getUIntExact` (`toIntExact` throws `ArithmeticException`) and
+    /// `getUShort` (`require(0 <= x && x <= 0xFFFF)` on the value narrowed
+    /// to 32 bits).
     #[error("VLQ value {got} too large for {type_name}")]
     ValueTooLarge {
         /// Name of the requested integer type (`"u32"` / `"u16"`).
@@ -111,8 +204,15 @@ pub enum ReadError {
     /// caller's wire format — supply a short context string.
     #[error("invalid data: {0}")]
     InvalidData(String),
-    /// Nested value/expression deserialization exceeded the maximum tree depth
-    /// (Scala `SigmaConstants.MaxTreeDepth`). Scala raises this as a
+    /// A Sigma validation rule failed while reading an embedded expression.
+    #[error("invalid data: {message}")]
+    SigmaValidation {
+        rule_id: u16,
+        args: Vec<u8>,
+        message: String,
+    },
+    /// Deserialization exceeded the value/expression or type recursion bound
+    /// (Scala `SigmaConstants.MaxTreeDepth` or `MaxTypeDepth`). Scala raises this as a
     /// `SerializerException` (`DeserializeCallDepthExceeded`), which is NOT in
     /// the set its `ErgoTreeSerializer.deserializeErgoTree` catches, so it is
     /// never wrapped into an `UnparsedErgoTree` (soft fork) even for
@@ -122,6 +222,11 @@ pub enum ReadError {
         /// The depth bound that was exceeded.
         max: usize,
     },
+    /// A direct JVM ClassCastException. Hard at the wire boundary, but the
+    /// deserialize-substitution rewrite rule deliberately swallows this class.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/kiama/rewriting/Rewriter.scala#L180-L191>
+    #[error("deserialization class cast: {0}")]
+    ClassCast(String),
     /// A hard, NON-soft-forkable deserialization rejection that must propagate
     /// even out of a size-delimited tree — the Rust analog of a Scala
     /// `SerializerException` (as opposed to a soft-forkable `ValidationException`,
@@ -138,6 +243,147 @@ pub enum ReadError {
     HardReject(String),
 }
 
+/// Where the parser passed the first method its tree's registry cannot
+/// resolve (after the method's receiver and value args): the point Scala's
+/// `MethodCallSerializer.parse` throws a method-resolution
+/// `ValidationException`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedMethodCheckpoint {
+    /// The reader's position at the throw: after the receiver and the value
+    /// arguments, whatever the parser reads from there on.
+    pub position: usize,
+    /// Group elements recorded before the throw.
+    pub group_elements: usize,
+    /// Container (type) code of the method.
+    pub type_id: u8,
+    /// Method code.
+    pub method_id: u8,
+    /// Shadow reader level at the throw ([`VlqReader::scala_level`]).
+    pub scala_level: usize,
+    /// Levels already leaked at the throw ([`VlqReader::leaked_levels`]).
+    pub leaked_levels: usize,
+    /// The constant store at the throw ([`VlqReader::constant_store`]), which
+    /// Scala's reader keeps when the tree is then kept unparsed.
+    pub constant_store: Option<ConstantStore>,
+    /// [`VlqReader::was_deserialize`] at the throw, which Scala's reader
+    /// keeps likewise.
+    pub was_deserialize: bool,
+    /// The bindings at the throw ([`VlqReader::val_bindings`]), their types
+    /// ([`VlqReader::binding_types`]) and the bindings recorded so far
+    /// ([`VlqReader::binding_writes`]). Scala's `valDefTypeStore` keeps the
+    /// bindings made before the throw, and the parse makes none after it.
+    pub val_bindings: Option<std::collections::BTreeSet<u32>>,
+    /// See [`Self::val_bindings`].
+    pub binding_types: Option<BindingTypes>,
+    /// See [`Self::val_bindings`].
+    pub binding_writes: usize,
+}
+
+/// Scala's `SigmaByteReader.constantStore` as the ErgoTree reader tracks it.
+///
+/// `ErgoTreeSerializer.deserializeErgoTree` installs a store of the tree's
+/// segregated constants after reading them and puts the previous store back
+/// only when the tree parses. When a size-delimited tree is kept unparsed
+/// (`UnparsedErgoTree`) the store installed at the throw stays on the reader,
+/// and the placeholders the enclosing tree reads afterwards take their type
+/// and index bound from it.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L141-L214>
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstantStore {
+    /// The segregated constants of the tree whose body is being read; the
+    /// tree's parser holds them. The value is their number.
+    Own(usize),
+    /// The constants of a tree that was kept unparsed, left on the reader.
+    Unrestored(UnrestoredConstantStore),
+}
+
+impl ConstantStore {
+    /// The number of constants in the store.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Own(len) => *len,
+            Self::Unrestored(store) => store.len,
+        }
+    }
+
+    /// Whether the store holds no constants.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The types of the bindings on a reader, held for the parser that knows
+/// the type ([`VlqReader::binding_types`]). Cloning shares them; a write
+/// through [`VlqReader::binding_types_mut`] copies them first if shared.
+#[derive(Clone)]
+pub struct BindingTypes(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl BindingTypes {
+    /// The types, if they are held as a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+/// The same types: shared, not copied since.
+impl PartialEq for BindingTypes {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for BindingTypes {}
+
+impl std::fmt::Debug for BindingTypes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BindingTypes")
+    }
+}
+
+/// The constants of a tree kept unparsed, as its parser left them. The reader
+/// crate does not know their type; the parser that stored them reads them
+/// back with [`UnrestoredConstantStore::get`].
+#[derive(Clone)]
+pub struct UnrestoredConstantStore {
+    len: usize,
+    constants: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl UnrestoredConstantStore {
+    /// Keep `len` constants held in `constants`.
+    pub fn new<T: std::any::Any + Send + Sync>(len: usize, constants: std::sync::Arc<T>) -> Self {
+        Self { len, constants }
+    }
+
+    /// The constants, if they were stored as a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.constants.downcast_ref()
+    }
+
+    /// The same for every clone of this store, so a memory estimate can
+    /// count shared constants once.
+    pub fn allocation_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.constants) as *const () as usize
+    }
+}
+
+impl std::fmt::Debug for UnrestoredConstantStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnrestoredConstantStore")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two stores are equal when they are the same stored constants.
+impl PartialEq for UnrestoredConstantStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && std::sync::Arc::ptr_eq(&self.constants, &other.constants)
+    }
+}
+
+impl Eq for UnrestoredConstantStore {}
+
 impl<'a> VlqReader<'a> {
     /// Wrap a byte slice for sequential decoding. The reader borrows `data`
     /// for its full lifetime.
@@ -146,13 +392,234 @@ impl<'a> VlqReader<'a> {
             data,
             pos: 0,
             position_limit: None,
+            nesting_depth_base: 0,
+            header_spans: None,
             group_elements: Vec::new(),
             unresolved_method_checkpoint: None,
+            scala_level: 0,
+            leaked_levels: 0,
             ergo_tree_version: None,
+            constant_store: None,
+            val_bindings: None,
+            binding_types: None,
             embeddable_activated_version: None,
             trusted: false,
             activated_script_version: None,
+            strict_method_resolution: false,
+            defers_unresolved_methods: false,
+            degraded_trees: 0,
+            left_store_reads: 0,
+            outer_binding_reads: 0,
+            was_deserialize: false,
+            binding_writes: 0,
         }
+    }
+
+    /// The reader's state here, for [`rewind`](Self::rewind).
+    pub fn mark(&self) -> ReaderMark {
+        // Every field is named, so a new one cannot be left out.
+        let Self {
+            data: _,
+            pos,
+            position_limit,
+            nesting_depth_base,
+            group_elements,
+            unresolved_method_checkpoint,
+            scala_level,
+            leaked_levels,
+            ergo_tree_version,
+            constant_store,
+            val_bindings,
+            binding_types,
+            embeddable_activated_version,
+            trusted,
+            activated_script_version,
+            strict_method_resolution,
+            defers_unresolved_methods,
+            header_spans,
+            degraded_trees,
+            left_store_reads,
+            outer_binding_reads,
+            was_deserialize,
+            binding_writes,
+        } = self;
+        ReaderMark {
+            pos: *pos,
+            position_limit: *position_limit,
+            nesting_depth_base: *nesting_depth_base,
+            group_elements: group_elements.len(),
+            unresolved_method_checkpoint: unresolved_method_checkpoint.clone(),
+            scala_level: *scala_level,
+            leaked_levels: *leaked_levels,
+            ergo_tree_version: *ergo_tree_version,
+            constant_store: constant_store.clone(),
+            val_bindings: val_bindings.clone(),
+            binding_types: binding_types.clone(),
+            embeddable_activated_version: *embeddable_activated_version,
+            trusted: *trusted,
+            activated_script_version: *activated_script_version,
+            strict_method_resolution: *strict_method_resolution,
+            defers_unresolved_methods: *defers_unresolved_methods,
+            header_spans: header_spans.as_ref().map(Vec::len),
+            degraded_trees: *degraded_trees,
+            left_store_reads: *left_store_reads,
+            outer_binding_reads: *outer_binding_reads,
+            was_deserialize: *was_deserialize,
+            binding_writes: *binding_writes,
+        }
+    }
+
+    /// Return to a [`mark`](Self::mark) taken earlier on this reader, undoing
+    /// every read since: the position, each setting, and what the reads
+    /// recorded (group elements, bindings, header spans, levels).
+    pub fn rewind(&mut self, mark: ReaderMark) {
+        let Self {
+            data: _,
+            pos,
+            position_limit,
+            nesting_depth_base,
+            group_elements,
+            unresolved_method_checkpoint,
+            scala_level,
+            leaked_levels,
+            ergo_tree_version,
+            constant_store,
+            val_bindings,
+            binding_types,
+            embeddable_activated_version,
+            trusted,
+            activated_script_version,
+            strict_method_resolution,
+            defers_unresolved_methods,
+            header_spans,
+            degraded_trees,
+            left_store_reads,
+            outer_binding_reads,
+            was_deserialize,
+            binding_writes,
+        } = self;
+        *pos = mark.pos;
+        *position_limit = mark.position_limit;
+        *nesting_depth_base = mark.nesting_depth_base;
+        group_elements.truncate(mark.group_elements);
+        *unresolved_method_checkpoint = mark.unresolved_method_checkpoint;
+        *scala_level = mark.scala_level;
+        *leaked_levels = mark.leaked_levels;
+        *ergo_tree_version = mark.ergo_tree_version;
+        *constant_store = mark.constant_store;
+        *val_bindings = mark.val_bindings;
+        *binding_types = mark.binding_types;
+        *embeddable_activated_version = mark.embeddable_activated_version;
+        *trusted = mark.trusted;
+        *activated_script_version = mark.activated_script_version;
+        *strict_method_resolution = mark.strict_method_resolution;
+        *defers_unresolved_methods = mark.defers_unresolved_methods;
+        match (header_spans.as_mut(), mark.header_spans) {
+            (Some(spans), Some(len)) => spans.truncate(len),
+            (_, None) => *header_spans = None,
+            (None, Some(_)) => {}
+        }
+        *degraded_trees = mark.degraded_trees;
+        *left_store_reads = mark.left_store_reads;
+        *outer_binding_reads = mark.outer_binding_reads;
+        *was_deserialize = mark.was_deserialize;
+        *binding_writes = mark.binding_writes;
+    }
+
+    /// Record a tree kept unparsed; see [`degraded_trees`](Self::degraded_trees).
+    pub fn note_degraded_tree(&mut self) {
+        self.degraded_trees += 1;
+    }
+
+    /// Carry over the trees a sub-reader standing for this one kept unparsed.
+    pub fn add_degraded_trees(&mut self, count: usize) {
+        self.degraded_trees += count;
+    }
+
+    /// Trees kept unparsed so far on this reader, nested ones included. Only
+    /// a difference of two readings is meaningful: zero means that every
+    /// tree read in between was parsed from exactly the bytes it consumed.
+    pub fn degraded_trees(&self) -> usize {
+        self.degraded_trees
+    }
+
+    /// Record `count` placeholders typed by a store that is not the one of
+    /// the tree they are in; see [`left_store_reads`](Self::left_store_reads).
+    pub fn add_left_store_reads(&mut self, count: usize) {
+        self.left_store_reads += count;
+    }
+
+    /// Placeholders read so far on this reader whose type came from a
+    /// [`ConstantStore::Unrestored`]. Only a difference of two readings is
+    /// meaningful.
+    pub fn left_store_reads(&self) -> usize {
+        self.left_store_reads
+    }
+
+    /// See [`outer_binding_reads`](Self::outer_binding_reads).
+    pub fn add_outer_binding_reads(&mut self, count: usize) {
+        self.outer_binding_reads += count;
+    }
+
+    /// Times a script read on this reader took the type of a variable from a
+    /// binding of its own reader. Only a difference of two readings is
+    /// meaningful.
+    pub fn outer_binding_reads(&self) -> usize {
+        self.outer_binding_reads
+    }
+
+    /// Scala's `SigmaByteReader.wasDeserialize`: set by every
+    /// `DeserializeContext` or `DeserializeRegister` node read, and taken by
+    /// the ErgoTree reader as the tree's `hasDeserialize`. The reader saves
+    /// and clears it before a tree's body and puts it back only when the body
+    /// parses, so a body given up leaves the flag as it was at the throw.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L160-L168>
+    pub fn was_deserialize(&self) -> bool {
+        self.was_deserialize
+    }
+
+    /// Record a `DeserializeContext` or `DeserializeRegister` node read.
+    pub fn note_deserialize_node(&mut self) {
+        self.was_deserialize = true;
+    }
+
+    /// Set [`was_deserialize`](Self::was_deserialize), returning the old value.
+    pub fn replace_was_deserialize(&mut self, value: bool) -> bool {
+        std::mem::replace(&mut self.was_deserialize, value)
+    }
+
+    /// Resolve embedded-expression methods eagerly, at Scala's serializer boundary.
+    pub fn set_strict_method_resolution(&mut self) {
+        self.strict_method_resolution = true;
+    }
+
+    /// Whether unresolved methods must fail before parsing continues.
+    pub fn strict_method_resolution(&self) -> bool {
+        self.strict_method_resolution
+    }
+
+    /// Set whether an unresolved method only marks the checkpoint (see the
+    /// field), returning the previous value so a tree reader can scope it.
+    pub fn set_defers_unresolved_methods(&mut self, defers: bool) -> bool {
+        std::mem::replace(&mut self.defers_unresolved_methods, defers)
+    }
+
+    /// Whether the innermost tree being read is size-delimited (see the field).
+    pub fn defers_unresolved_methods(&self) -> bool {
+        self.defers_unresolved_methods
+    }
+
+    /// Whether an unresolved method fails the read where it is found: on a
+    /// reader that knows the activated script version it reads under, unless
+    /// it is a trusted source (stored history) or inside a size-delimited
+    /// tree, which keeps the tree unparsed instead; and always on a strict
+    /// reader. A reader without an activated version (a re-read for a
+    /// transaction id, a fee or an API view) does not know the registry a
+    /// register resolves against, so it only marks the method.
+    pub fn rejects_unresolved_methods(&self) -> bool {
+        self.strict_method_resolution
+            || (self.activated_script_version.is_some()
+                && !(self.defers_unresolved_methods || self.trusted))
     }
 
     /// Set the activated script version this reader parses under (see the
@@ -205,14 +672,37 @@ impl<'a> VlqReader<'a> {
         self.pos
     }
 
-    /// Record a group-element encoding seen during the parse (the raw 33 bytes,
-    /// exactly as on the wire). Called by the deserializers at every point the
-    /// Scala reference would curve-check a group element.
+    /// Enable retained header-slice observations for differential checks.
+    pub fn enable_header_spans(&mut self) {
+        self.header_spans = Some(Vec::new());
+    }
+
+    /// Whether nested readers should collect the same diagnostic observations.
+    pub fn collects_header_spans(&self) -> bool {
+        self.header_spans.is_some()
+    }
+
+    /// Observe a successfully parsed header independently of SHeader ID hashing.
+    pub fn record_header_span(&mut self, start: usize, end: usize) {
+        if let Some(spans) = &mut self.header_spans {
+            spans.push((start, end));
+        }
+    }
+
+    /// Observed header boundaries in this reader's input coordinate space.
+    pub fn header_spans(&self) -> &[(usize, usize)] {
+        self.header_spans.as_deref().unwrap_or(&[])
+    }
+
+    /// Record a parsed group-element encoding for deferred curve validation.
+    /// The group reader normalizes every zero-prefix identity to 33 zero bytes;
+    /// this sideband is not the original wire slice. Use `data_slice` with
+    /// recorded positions when original bytes are required.
     pub fn record_group_element(&mut self, ge: [u8; 33]) {
         self.group_elements.push(ge);
     }
 
-    /// All group-element encodings seen so far.
+    /// All parsed/normalized group-element encodings recorded so far.
     pub fn group_elements(&self) -> &[[u8; 33]] {
         &self.group_elements
     }
@@ -230,16 +720,33 @@ impl<'a> VlqReader<'a> {
     /// group-element count the FIRST time only — Scala throws at the first such
     /// method, so later ones are irrelevant. See
     /// [`unresolved_method_checkpoint`](Self::unresolved_method_checkpoint).
-    pub fn mark_unresolved_method_checkpoint(&mut self) {
+    pub fn mark_unresolved_method_checkpoint(&mut self, type_id: u8, method_id: u8) {
         if self.unresolved_method_checkpoint.is_none() {
-            self.unresolved_method_checkpoint = Some(self.group_elements.len());
+            self.unresolved_method_checkpoint = Some(UnresolvedMethodCheckpoint {
+                position: self.pos,
+                group_elements: self.group_elements.len(),
+                type_id,
+                method_id,
+                scala_level: self.scala_level,
+                leaked_levels: self.leaked_levels,
+                constant_store: self.constant_store.clone(),
+                was_deserialize: self.was_deserialize,
+                val_bindings: self.val_bindings.clone(),
+                binding_types: self.binding_types.clone(),
+                binding_writes: self.binding_writes,
+            });
         }
     }
 
-    /// The group-element count at the first unresolved method's resolution point,
-    /// or `None` if every method in the body resolved.
-    pub fn unresolved_method_checkpoint(&self) -> Option<usize> {
-        self.unresolved_method_checkpoint
+    /// The reader's state at the first unresolved method, or `None` if every
+    /// method in the body resolved.
+    pub fn unresolved_method_checkpoint(&self) -> Option<&UnresolvedMethodCheckpoint> {
+        self.unresolved_method_checkpoint.as_ref()
+    }
+
+    /// Take the unresolved-method checkpoint, leaving none.
+    pub fn take_unresolved_method_checkpoint(&mut self) -> Option<UnresolvedMethodCheckpoint> {
+        self.unresolved_method_checkpoint.take()
     }
 
     /// Restore the unresolved-method checkpoint to a previously saved value. Scopes
@@ -248,8 +755,124 @@ impl<'a> VlqReader<'a> {
     /// into the enclosing tree's soft-fork wrap), so an unresolved method inside it
     /// must NOT mark the outer tree's checkpoint. Save before parsing the nested
     /// body, restore after.
-    pub fn restore_unresolved_method_checkpoint(&mut self, saved: Option<usize>) {
+    pub fn restore_unresolved_method_checkpoint(
+        &mut self,
+        saved: Option<UnresolvedMethodCheckpoint>,
+    ) {
         self.unresolved_method_checkpoint = saved;
+    }
+
+    /// Start tracking variable bindings: call only where Scala starts a fresh
+    /// reader, so its `valDefTypeStore` is empty. No-op if already tracking.
+    pub fn track_val_bindings(&mut self) {
+        self.val_bindings.get_or_insert_with(Default::default);
+    }
+
+    /// Whether this reader knows every binding Scala's store would hold.
+    pub fn tracks_val_bindings(&self) -> bool {
+        self.val_bindings.is_some()
+    }
+
+    /// Record a `ValDef` / `FunDef` / `FuncValue` argument binding.
+    pub fn bind_val(&mut self, id: u32) {
+        self.binding_writes += 1;
+        if let Some(bindings) = &mut self.val_bindings {
+            bindings.insert(id);
+        }
+    }
+
+    /// Record the bindings a parse of the same bytes made elsewhere: the ids
+    /// it bound and how many bindings it recorded.
+    pub fn replay_bindings(&mut self, ids: &[u32], writes: usize) {
+        self.binding_writes += writes;
+        if let Some(bindings) = &mut self.val_bindings {
+            bindings.extend(ids.iter().copied());
+        }
+    }
+
+    /// Carry over the bindings a sub-reader standing for this one recorded.
+    pub fn add_binding_writes(&mut self, writes: usize) {
+        self.binding_writes += writes;
+    }
+
+    /// Bindings recorded so far on this reader, whether or not it tracks
+    /// their ids. Scala's `valDefTypeStore` is written by exactly these
+    /// nodes, so only a difference of two readings is meaningful: zero means
+    /// the parse in between left the store as it was.
+    pub fn binding_writes(&self) -> usize {
+        self.binding_writes
+    }
+
+    /// Whether `id` was bound earlier on this reader.
+    pub fn is_val_bound(&self, id: u32) -> bool {
+        self.val_bindings
+            .as_ref()
+            .is_some_and(|bindings| bindings.contains(&id))
+    }
+
+    /// The tracked bindings, for carrying into and out of a sub-reader that
+    /// Scala would read on the same reader.
+    pub fn val_bindings(&self) -> Option<&std::collections::BTreeSet<u32>> {
+        self.val_bindings.as_ref()
+    }
+
+    /// Replace the tracked bindings (see [`Self::val_bindings`]).
+    pub fn set_val_bindings(&mut self, bindings: Option<std::collections::BTreeSet<u32>>) {
+        self.val_bindings = bindings;
+    }
+
+    /// The types of the bindings made on this reader, if any was recorded.
+    pub fn binding_types(&self) -> Option<&BindingTypes> {
+        self.binding_types.as_ref()
+    }
+
+    /// Replace the binding types, for carrying them into and out of a
+    /// sub-reader that Scala would read on the same reader.
+    pub fn set_binding_types(&mut self, types: Option<BindingTypes>) {
+        self.binding_types = types;
+    }
+
+    /// The binding types as a `T` to write to, created empty if there are
+    /// none (or they are held as another type). Copied first if a mark or a
+    /// sub-reader shares them.
+    pub fn binding_types_mut<T: std::any::Any + Clone + Default + Send + Sync>(
+        &mut self,
+    ) -> &mut T {
+        let types = self
+            .binding_types
+            .get_or_insert_with(|| BindingTypes(std::sync::Arc::new(T::default())));
+        if std::sync::Arc::get_mut(&mut types.0).is_none() || types.get::<T>().is_none() {
+            let own = types.get::<T>().cloned().unwrap_or_default();
+            types.0 = std::sync::Arc::new(own);
+        }
+        std::sync::Arc::get_mut(&mut types.0)
+            .and_then(|types| types.downcast_mut())
+            .expect("binding types were just made unshared and of this type")
+    }
+
+    /// The number of constants in the current constant store, absent outside
+    /// any tree body.
+    pub fn constant_pool_len(&self) -> Option<usize> {
+        self.constant_store.as_ref().map(ConstantStore::len)
+    }
+
+    /// Install a store of `len` constants held by the tree's own parser, or
+    /// none. See [`ConstantStore`].
+    pub fn set_constant_pool_len(&mut self, len: Option<usize>) {
+        self.constant_store = len.map(ConstantStore::Own);
+    }
+
+    /// The current constant store. See [`ConstantStore`].
+    pub fn constant_store(&self) -> Option<&ConstantStore> {
+        self.constant_store.as_ref()
+    }
+
+    /// Replace the current constant store, returning the previous one.
+    pub fn replace_constant_store(
+        &mut self,
+        store: Option<ConstantStore>,
+    ) -> Option<ConstantStore> {
+        std::mem::replace(&mut self.constant_store, store)
     }
 
     /// The ErgoTree header version of the body being parsed (`None` = headerless
@@ -273,11 +896,73 @@ impl<'a> VlqReader<'a> {
         self.embeddable_activated_version
     }
 
-    /// Set the activated-version override for V6-embeddable TYPE-code gating.
-    /// `None` restores header-version gating. Set ONLY by the ergo-compiler
-    /// self-check; byte-inert for consensus callers (which never touch it).
+    /// Set the low-level embeddable type-table override. `None` restores
+    /// header-based membership. Prefer whole-tree parsing for acceptance checks;
+    /// an explicit override can admit types the emitted header does not support.
     pub fn set_embeddable_activated_version(&mut self, version: Option<u8>) {
         self.embeddable_activated_version = version;
+    }
+
+    /// Depth consumed by enclosing nested-value parses (Scala
+    /// `CoreByteReader.level` at the point the current parse started). Save
+    /// before setting a scoped base so it can be restored afterwards.
+    pub fn nesting_depth_base(&self) -> usize {
+        self.nesting_depth_base
+    }
+
+    /// Set the base the current expression's 0-based depth counts from. Set only
+    /// when crossing into a nested value that re-enters the expression parser on
+    /// this reader (an `SBox` constant's box script); `0` is the default for a
+    /// top-level parse and leaves depth accounting exactly as it was.
+    pub fn set_nesting_depth_base(&mut self, base: usize) {
+        self.nesting_depth_base = base;
+    }
+
+    /// The level a depth check counts its own depth from: the enclosing
+    /// nested-value base plus the levels degraded trees leaked on this
+    /// reader.
+    pub fn depth_floor(&self) -> usize {
+        self.nesting_depth_base.saturating_add(self.leaked_levels)
+    }
+
+    /// Enter a frame that raises Scala's reader level. Call once the frame's
+    /// depth check has passed, and pair it with [`exit_level`](Self::exit_level)
+    /// on the frame's success path only: an error return keeps the level, as
+    /// Scala's relative `r.level = r.level - 1` never runs for a frame an
+    /// exception unwinds.
+    pub fn enter_level(&mut self) {
+        self.scala_level += 1;
+    }
+
+    /// Leave a frame entered with [`enter_level`](Self::enter_level) that
+    /// returned normally.
+    pub fn exit_level(&mut self) {
+        self.scala_level = self.scala_level.saturating_sub(1);
+    }
+
+    /// The shadow level (see [`enter_level`](Self::enter_level)). Compare two
+    /// readings to count the frames entered and not left in between.
+    pub fn scala_level(&self) -> usize {
+        self.scala_level
+    }
+
+    /// Set the shadow level, to carry it into or out of a sub-reader that
+    /// stands for the same Scala reader.
+    pub fn set_scala_level(&mut self, level: usize) {
+        self.scala_level = level;
+    }
+
+    /// Levels left open on this reader by size-delimited trees that degraded
+    /// to `UnparsedErgoTree` (Scala keeps them: `deserializeErgoTree` restores
+    /// only the position limit). Every depth check counts them.
+    pub fn leaked_levels(&self) -> usize {
+        self.leaked_levels
+    }
+
+    /// Set the leaked levels: to carry them across a sub-reader, or to start
+    /// the fresh level of a new Scala reader.
+    pub fn set_leaked_levels(&mut self, levels: usize) {
+        self.leaked_levels = levels;
     }
 
     /// Current position limit (`None` = unbounded). Save before setting a scoped
@@ -299,10 +984,14 @@ impl<'a> VlqReader<'a> {
     fn check_position_limit(&self) -> Result<(), ReadError> {
         if let Some(limit) = self.position_limit {
             if self.pos > limit {
-                return Err(ReadError::InvalidData(format!(
-                    "position {} exceeds limit {limit} (CheckPositionLimit, rule 1014)",
-                    self.pos
-                )));
+                return Err(ReadError::SigmaValidation {
+                    rule_id: 1014,
+                    args: vec![],
+                    message: format!(
+                        "position {} exceeds limit {limit} (CheckPositionLimit, rule 1014)",
+                        self.pos
+                    ),
+                });
             }
         }
         Ok(())
@@ -348,14 +1037,18 @@ impl<'a> VlqReader<'a> {
     /// Consume `n` raw bytes and return them as a borrowed slice.
     pub fn get_bytes(&mut self, n: usize) -> Result<&'a [u8], ReadError> {
         self.check_position_limit()?;
-        if self.pos + n > self.data.len() {
+        let end = self.pos.checked_add(n).ok_or(ReadError::UnexpectedEnd {
+            pos: self.pos,
+            needed: n,
+        })?;
+        if end > self.data.len() {
             return Err(ReadError::UnexpectedEnd {
                 pos: self.pos,
                 needed: n,
             });
         }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
         Ok(slice)
     }
 
@@ -446,14 +1139,19 @@ impl<'a> VlqReader<'a> {
         Ok(val)
     }
 
-    /// Decode a VLQ-encoded `u16`. Returns
-    /// [`ReadError::ValueTooLarge`] if the VLQ-decoded `u64` does
-    /// not fit in `u16` — matches Scala `getUShortExact` and
-    /// sigma-rust `u16::try_from(u64)`.
+    /// Decode a VLQ-encoded unsigned short with Scala's `getUShort`
+    /// semantics (scorex-util 0.2.1 `VLQReader.getUShort`): read a full
+    /// `getULong`, narrow it with `.toInt` (keep the low 32 bits, two's
+    /// complement), and only then require `0..=0xFFFF`. So `2^32 + 1` reads
+    /// as 1, while `2^32 + 2^16` narrows to 65536 and is refused with
+    /// [`ReadError::ValueTooLarge`]. Every count, length and index the
+    /// reference reads with `getUShort` goes through here: transaction
+    /// input / data-input / output counts, box index, proof length,
+    /// collection and BigInt sizes, SigmaBoolean child counts.
     pub fn get_u16(&mut self) -> Result<u16, ReadError> {
         self.check_position_limit()?;
         let (val, consumed) = vlq::decode_vlq(&self.data[self.pos..])?;
-        let narrowed = u16::try_from(val).map_err(|_| ReadError::ValueTooLarge {
+        let narrowed = u16::try_from(val as u32 as i32).map_err(|_| ReadError::ValueTooLarge {
             type_name: "u16",
             got: val,
         })?;
@@ -466,7 +1164,7 @@ impl<'a> VlqReader<'a> {
     /// header fields.
     ///
     /// **Not the same as [`Self::get_u16`]**, which is VLQ-decoded
-    /// (Scala-parity with `getUShortExact`). A caller reaching for raw
+    /// (Scala-parity with `getUShort`). A caller reaching for raw
     /// BE here when they wanted VLQ — or vice versa — silently
     /// corrupts the wire format.
     ///
@@ -784,7 +1482,55 @@ mod tests {
         );
     }
 
-    // ----- oracle parity (Scala getUIntExact / getUShortExact) -----
+    // ----- oracle parity (Scala getUIntExact / getUShort) -----
+
+    /// Scala `getUShort` narrows the full `getULong` to 32 bits BEFORE its
+    /// `0..=0xFFFF` check. JVM (`ErgoSerdeOracle.scala`, sigma-state 6.0.6,
+    /// `constant` surface, a `Coll[Byte]` whose length is the VLQ):
+    /// `0e 8180808010 ab` (2^32 + 1) -> `ACCEPT 0e01ab`; `0e 8100 ab`
+    /// (over-long 1) -> `ACCEPT 0e01ab`; `0e 81808080808080808002 ab`
+    /// (a tenth byte `02`) -> `ACCEPT 0e01ab`; `0e 8080808080808080807f`
+    /// (only bit 63 set) -> `ACCEPT 0e00`.
+    #[test]
+    fn get_u16_narrows_to_32_bits_before_the_range_check() {
+        let cases: [(Vec<u8>, u16); 7] = [
+            (vlq((1 << 32) | 1), 1),
+            (vlq(1 << 32), 0),
+            (vlq((1 << 32) | 0xFFFF), 0xFFFF),
+            (vlq(0xFFFF), 0xFFFF),
+            (vec![0x81, 0x00], 1),
+            (
+                vec![0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
+                1,
+            ),
+            (
+                vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f],
+                0,
+            ),
+        ];
+        for (bytes, want) in cases {
+            let mut r = VlqReader::new(&bytes);
+            assert_eq!(r.get_u16().unwrap(), want, "{bytes:02x?}");
+            assert!(r.is_empty(), "{bytes:02x?}: the whole VLQ is consumed");
+        }
+    }
+
+    /// The narrowed value must still be an unsigned short. JVM (as above):
+    /// `0e 8080848010` (2^32 + 2^16, narrowing to 65536) -> `REJECT
+    /// IllegalArgumentException`. 2^31 narrows to a negative `Int` and is
+    /// refused the same way.
+    #[test]
+    fn get_u16_narrowed_value_out_of_range_errors() {
+        for v in [(1u64 << 32) | (1 << 16), 1 << 16, 1 << 31, u32::MAX as u64] {
+            let bytes = vlq(v);
+            let mut r = VlqReader::new(&bytes);
+            assert!(
+                matches!(r.get_u16(), Err(ReadError::ValueTooLarge { got, .. }) if got == v),
+                "{v:#x}"
+            );
+            assert_eq!(r.position(), 0, "{v:#x}: a failed read must not advance");
+        }
+    }
 
     #[test]
     fn get_u32_above_i32_max_returns_value_too_large_no_advance() {
@@ -867,5 +1613,145 @@ mod tests {
         // get_u64 accepts and returns the original value.
         let mut r2 = VlqReader::new(&bytes);
         assert_eq!(r2.get_u64().unwrap(), 0x8000_0000);
+    }
+
+    /// Every binding counts, tracked or not; a rewind takes the count back
+    /// and a replay adds the writes of the parse it stands for.
+    #[test]
+    fn binding_writes_count_every_binding() {
+        let mut r = VlqReader::new(&[]);
+        r.bind_val(1);
+        assert_eq!(r.binding_writes(), 1);
+        let mark = r.mark();
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.bind_val(2);
+        assert_eq!(r.binding_writes(), 3);
+        r.rewind(mark);
+        assert_eq!(r.binding_writes(), 1);
+        r.track_val_bindings();
+        r.replay_bindings(&[4], 2);
+        assert_eq!(r.binding_writes(), 3);
+        assert!(r.is_val_bound(4));
+    }
+
+    #[test]
+    fn binding_types_are_copied_before_a_write_and_rewound_with_a_mark() {
+        type Types = std::collections::HashMap<u32, u8>;
+        let mut r = VlqReader::new(&[]);
+        assert!(r.binding_types().is_none());
+        r.binding_types_mut::<Types>().insert(1, 10);
+        let mark = r.mark();
+        let shared = r.binding_types().cloned();
+        r.binding_types_mut::<Types>().insert(1, 11);
+        r.binding_types_mut::<Types>().insert(2, 20);
+        // The mark and the clone kept the types as they were.
+        assert_eq!(shared.unwrap().get::<Types>().unwrap().get(&1), Some(&10));
+        r.rewind(mark);
+        let types = r.binding_types().unwrap().get::<Types>().unwrap();
+        assert_eq!(types.get(&1), Some(&10));
+        assert_eq!(types.get(&2), None);
+        // Types held as another type are replaced by an empty store.
+        assert!(r.binding_types_mut::<Vec<u8>>().is_empty());
+    }
+
+    #[test]
+    fn unresolved_methods_fail_only_where_the_activated_version_is_known() {
+        let mut r = VlqReader::new(&[]);
+        assert!(!r.rejects_unresolved_methods());
+        r.set_activated_script_version(Some(3));
+        assert!(r.rejects_unresolved_methods());
+        let saved = r.set_defers_unresolved_methods(true);
+        assert!(!r.rejects_unresolved_methods());
+        r.set_defers_unresolved_methods(saved);
+        r.set_trusted(true);
+        assert!(!r.rejects_unresolved_methods());
+        let mut strict = VlqReader::new(&[]);
+        strict.set_strict_method_resolution();
+        assert!(strict.rejects_unresolved_methods());
+    }
+
+    #[test]
+    fn unresolved_method_checkpoint_records_the_bindings() {
+        type Types = std::collections::HashMap<u32, u8>;
+        let mut r = VlqReader::new(&[]);
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.binding_types_mut::<Types>().insert(1, 10);
+        r.mark_unresolved_method_checkpoint(4, 127);
+        r.bind_val(2);
+        r.binding_types_mut::<Types>().insert(1, 11);
+        let checkpoint = r.take_unresolved_method_checkpoint().unwrap();
+        assert_eq!(checkpoint.binding_writes, 1);
+        assert_eq!(checkpoint.val_bindings, Some([1].into()));
+        let types = checkpoint.binding_types.unwrap();
+        assert_eq!(types.get::<Types>().unwrap().get(&1), Some(&10));
+    }
+
+    #[test]
+    fn unresolved_method_checkpoint_records_the_constant_store() {
+        let stored = std::sync::Arc::new(vec![1u8, 2, 3]);
+        let store = ConstantStore::Unrestored(UnrestoredConstantStore::new(3, stored.clone()));
+        let mut r = VlqReader::new(&[]);
+        r.set_constant_pool_len(Some(2));
+        let own = r.replace_constant_store(Some(store.clone()));
+        assert_eq!(own, Some(ConstantStore::Own(2)));
+        assert_eq!(r.constant_pool_len(), Some(3));
+        r.mark_unresolved_method_checkpoint(12, 127);
+        // Only the first unresolved method counts.
+        r.set_constant_pool_len(Some(9));
+        r.mark_unresolved_method_checkpoint(12, 126);
+        let checkpoint = r.take_unresolved_method_checkpoint().unwrap();
+        assert_eq!(checkpoint.constant_store, Some(store));
+        let Some(ConstantStore::Unrestored(kept)) = checkpoint.constant_store else {
+            unreachable!()
+        };
+        assert_eq!(kept.get::<Vec<u8>>(), Some(&vec![1, 2, 3]));
+        assert_eq!(kept.get::<Vec<u16>>(), None);
+        assert!(r.unresolved_method_checkpoint().is_none());
+    }
+
+    #[test]
+    fn rewind_returns_a_reader_to_its_mark() {
+        let data = [7u8; 64];
+        let mut r = VlqReader::new(&data).with_activated_script_version(3);
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.record_group_element([2; 33]);
+        r.get_u8().unwrap();
+        let mark = r.mark();
+
+        r.get_bytes(20).unwrap();
+        r.set_position_limit(Some(40));
+        r.set_nesting_depth_base(3);
+        r.record_group_element([3; 33]);
+        r.mark_unresolved_method_checkpoint(1, 2);
+        r.enter_level();
+        r.set_leaked_levels(2);
+        r.set_ergo_tree_version(Some(1));
+        r.set_constant_pool_len(Some(4));
+        r.bind_val(9);
+        r.set_embeddable_activated_version(Some(2));
+        r.set_trusted(true);
+        r.set_activated_script_version(None);
+        r.set_strict_method_resolution();
+        r.note_degraded_tree();
+
+        r.rewind(mark);
+        assert_eq!(r.position(), 1);
+        assert_eq!(r.position_limit(), None);
+        assert_eq!(r.nesting_depth_base(), 0);
+        assert_eq!(r.group_elements(), &[[2; 33]]);
+        assert!(r.unresolved_method_checkpoint().is_none());
+        assert_eq!(r.scala_level(), 0);
+        assert_eq!(r.leaked_levels(), 0);
+        assert_eq!(r.ergo_tree_version(), None);
+        assert_eq!(r.constant_pool_len(), None);
+        assert!(r.is_val_bound(1) && !r.is_val_bound(9));
+        assert_eq!(r.embeddable_activated_version(), None);
+        assert!(!r.is_trusted());
+        assert_eq!(r.activated_script_version(), Some(3));
+        assert!(!r.strict_method_resolution());
+        assert_eq!(r.degraded_trees(), 0);
     }
 }

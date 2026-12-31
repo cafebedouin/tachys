@@ -1,6 +1,8 @@
 //! The wallet's own codec (`src/wire.rs`) held to the vendored one it took the place of: the same bytes out for the
 //! same thing, the same thing read from the same bytes, and the same bytes refused, on values and bytes made at
 //! random (the same ones every run) and on valid messages damaged a byte at a time. No network beyond this machine.
+//! Where the vendored codec is known to be stricter than the reference node (a modifiers message of a kind it does
+//! not know), the test says so and holds ours to the reference.
 use ergo_p2p::{framing as vf, handshake as vh, message as vm, types as vt};
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
@@ -449,6 +451,99 @@ fn a_handshake_is_the_same_bytes_and_reads_back_the_same_from_either() {
     assert_eq!(MAX_HANDSHAKE_SIZE, vh::MAX_HANDSHAKE_SIZE);
 }
 
+/// The bytes here are worked by hand from the reference node's source (v6.0.10 and scorex-util's VLQ reader and
+/// writer), not taken from either codec: a session id is a `Long` (`putLong`: ZigZag, then VLQ), a number is read
+/// from at most ten bytes with what lies above its 64th bit dropped, an unsigned short is judged on the number's low
+/// 32 bits, a declared address says four more than its length, and a header in sync info is under 1000 bytes.
+#[test]
+fn a_session_id_and_a_number_are_written_and_read_as_the_reference_node_does() {
+    let with_session = |session_id: i64| Handshake {
+        time: 0,
+        peer_spec: PeerSpec {
+            agent_name: "a".into(),
+            version: Version {
+                major: 1,
+                minor: 2,
+                patch: 3,
+            },
+            node_name: "n".into(),
+            declared_address: None,
+            features: vec![PeerFeature::SessionId {
+                magic: MAINNET_MAGIC,
+                session_id,
+            }],
+        },
+    };
+    // time, "a", 1.2.3, "n", no address, one feature: its id, its length, the network, the id
+    let before = [0, 1, b'a', 1, 2, 3, 1, b'n', 0, 1, 3];
+    for (id, written) in [
+        (-42, vec![0x53]),
+        (1, vec![0x02]),
+        (0, vec![0x00]),
+        (i64::MAX, [vec![0xFE], vec![0xFF; 8], vec![0x01]].concat()),
+        (i64::MIN, [vec![0xFF; 9], vec![0x01]].concat()),
+    ] {
+        let bytes = [
+            &before[..],
+            &[4 + written.len() as u8],
+            &MAINNET_MAGIC,
+            &written,
+        ]
+        .concat();
+        assert_eq!(serialize_handshake(&with_session(id)), bytes, "{id}");
+        assert_eq!(deserialize_handshake(&bytes), Ok(with_session(id)), "{id}");
+    }
+    // eight bytes as they stand, which this wallet wrote until finding 79: not a session id, and kept as it came
+    let old = [&MAINNET_MAGIC[..], &(-42i64).to_be_bytes()].concat();
+    let read = deserialize_handshake(&[&before[..], &[12], &old].concat()).unwrap();
+    assert_eq!(
+        read.peer_spec.features,
+        vec![PeerFeature::Unknown {
+            feature_id: 3,
+            data: old
+        }]
+    );
+    // a session id with a byte after it: the reference node would read it; here it is kept as it came
+    let trailing = [&MAINNET_MAGIC[..], &[0x53, 0x00]].concat();
+    let read = deserialize_handshake(&[&before[..], &[6], &trailing].concat()).unwrap();
+    assert!(matches!(
+        read.peer_spec.features[0],
+        PeerFeature::Unknown { feature_id: 3, .. }
+    ));
+
+    // a number: ten bytes at most, and the tenth gives one bit
+    let ten = [vec![0xFF; 9], vec![0x7F]].concat();
+    assert_eq!(Reader::new(&ten).get_u64(), Ok(u64::MAX));
+    assert!(Reader::new(&[0xFF; 11]).get_u64().is_err());
+    assert!(Reader::new(&[0xFF; 10]).get_u64().is_err());
+    // an unsigned short: 2^32 + 5 has 5 in its low 32 bits, and is read as 5; 65536 is refused
+    let mut w = Writer::new();
+    w.put_u64((1 << 32) + 5);
+    assert_eq!(Reader::new(&w.result()).get_u16(), Ok(5));
+    let mut w = Writer::new();
+    w.put_u64(65_536);
+    assert!(Reader::new(&w.result()).get_u16().is_err());
+
+    // a declared address that says three, one less than no bytes: the handshake is refused
+    assert!(deserialize_handshake(&[0, 1, b'a', 1, 2, 3, 1, b'n', 1, 3, 0, 0, 0, 0, 0]).is_err());
+    // and one that says four, no bytes and a port, is read
+    assert!(deserialize_handshake(&[0, 1, b'a', 1, 2, 3, 1, b'n', 1, 4, 0, 0]).is_ok());
+
+    // a header of 999 bytes is written and read back; one of 1000 is neither
+    let of = |len: usize| SyncInfo::V2 {
+        headers: vec![vec![7u8; len]],
+    };
+    let written = serialize_sync_info(&of(999)).unwrap();
+    assert_eq!(deserialize_sync_info(&written), Ok(of(999)));
+    assert!(serialize_sync_info(&of(1000)).is_err());
+    // (the same message, its header's length raised by one and a byte added: 999 is e7 07, 1000 is e8 07)
+    let mut one_more = written.clone();
+    assert_eq!(one_more[3..5], [0xE7, 0x07]);
+    one_more[3] = 0xE8;
+    one_more.push(7);
+    assert!(deserialize_sync_info(&one_more).is_err());
+}
+
 #[test]
 fn the_handshake_this_wallet_sends_is_read_by_the_vendored_codec_as_what_it_says() {
     // what `our_handshake` sends for a light client: its mode, and the session it is
@@ -573,8 +668,10 @@ fn each_message_is_the_same_bytes_and_reads_back_the_same_from_either() {
 
         // modifiers
         let n = [0, 1, 2, r.below(12)][r.below(4)];
+        // of a kind the vendored codec knows, most of them; it refuses any other, where the reference node takes any
+        // byte for the kind (`NetworkObjectTypeId.fromByte`), as the wallet's codec does
         let mods = ModifiersData {
-            type_id: r.next() as u8,
+            type_id: [101, 102, 104, 108, 2, r.next() as u8][r.below(6)],
             modifiers: (0..n)
                 .map(|_| {
                     let len = [0, 1, 220, r.below(600)][r.below(4)];
@@ -587,27 +684,42 @@ fn each_message_is_the_same_bytes_and_reads_back_the_same_from_either() {
             type_id: mods.type_id,
             modifiers: mods.modifiers.clone(),
         });
-        assert_eq!(
-            ours.clone().ok(),
-            theirs.ok(),
-            "round {round}: {n} modifiers"
-        );
+        let known = |kind: u8| [101, 102, 104, 108, 2].contains(&kind);
+        if known(mods.type_id) {
+            assert_eq!(
+                ours.clone().ok(),
+                theirs.ok(),
+                "round {round}: {n} modifiers"
+            );
+        } else {
+            assert!(
+                theirs.is_err(),
+                "round {round}: kind {} written by the vendored codec",
+                mods.type_id
+            );
+        }
         for data in [
             ours.clone().unwrap_or_default(),
             r.damaged(&ours.unwrap_or_default()),
             random.clone(),
         ] {
+            let theirs = vm::deserialize_modifiers(&data)
+                .ok()
+                .map(|d| ModifiersData {
+                    type_id: d.type_id,
+                    modifiers: d.modifiers,
+                });
+            // a kind the vendored codec does not know it refuses, whatever follows: nothing to hold ours to
+            if data.first().is_some_and(|&kind| !known(kind)) {
+                assert_eq!(theirs, None, "round {round}: modifiers {data:02x?}");
+                continue;
+            }
             read_alike(
                 "modifiers",
                 round,
                 &data,
                 deserialize_modifiers(&data).ok(),
-                vm::deserialize_modifiers(&data)
-                    .ok()
-                    .map(|d| ModifiersData {
-                        type_id: d.type_id,
-                        modifiers: d.modifiers,
-                    }),
+                theirs,
             );
         }
 
@@ -629,9 +741,9 @@ fn each_message_is_the_same_bytes_and_reads_back_the_same_from_either() {
                 headers: (0..n)
                     .map(|i| {
                         let len = if i == long {
-                            1001
+                            1000
                         } else {
-                            [0, 1, 220, 1000][r.below(4)]
+                            [0, 1, 220, 999][r.below(4)]
                         };
                         r.bytes(len)
                     })
