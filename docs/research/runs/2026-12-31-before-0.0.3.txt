@@ -1,0 +1,224 @@
+What was run before 0.0.3 on the release code (codec-0.19 at 612b68c), what one rig recipe found, and the same recipes
+after the change of finding 81. Build machine, Rust 1.101.0; evening of 2026-12-31 local, 2027-01-01 01:50 to 03:25 UTC.
+Paths are shortened, ids cut to eight characters, addresses left out.
+
+==== fuzz, 612b68c: nightly, cargo-fuzz 0.13.2, each `cargo +nightly fuzz run T corpus/T seeds/T -- -max_total_time=600`
+
+box_proof: Done 40732431 runs in 601 second(s); #40732431 DONE   cov: 558 ft: 1404 corp: 90/43Kb lim: 4096 exec/s: 67774 rss: 495Mb; artifacts 0
+signed_bytes: Done 4835422 runs in 601 second(s); #4835422 DONE   cov: 9162 ft: 32720 corp: 4898/626Kb lim: 4096 exec/s: 8045 rss: 1030Mb; artifacts 0
+header: Done 2103132 runs in 601 second(s); #2103132 DONE   cov: 1292 ft: 2073 corp: 155/32Kb lim: 4096 exec/s: 3499 rss: 424Mb; artifacts 0
+peer_message: 10,582,215 runs earlier the same day on fbc8514 (finding 80's record); no code change since (612b68c changes workflows, a manifest line and two texts).
+
+==== a phone, 612b68c (Galaxy Note 2, SGH-T889, LineageOS, Android 7.1.2, armeabi-v7a, over adb on the local network)
+==== builds
+android/build-core.sh: aarch64 5861280 B, armv7 3758800 B, no build-machine paths, JNI entry present
+the core as a program for the phone (cargo build --locked --profile phone -p tachys --target armv7-linux-androideabi,
+  build-core.sh's linker and path remapping): 3353680 B
+./gradlew assembleRelease -PtachysIdSuffix=.test: app-armeabi-v7a-release.apk 3781036 B (libtachys_c.so 3758800),
+  app-arm64-v8a-release.apk 4485132 B; package org.tachys.wallet.test, versionCode 3, versionName 0.0.3-spike, debug key
+  with --offline the same command failed (androidx.activity 1.7.0 not in Gradle's offline cache); without it, built
+
+==== on the phone
+the real app (org.tachys.wallet, 0.0.1-spike, updated 2026-11-16) was not touched: same version and update time after
+adb install of the copy: Success (no copy was there; the one of 2026-11-25 was gone)
+
+the core as a program, in /data/local/tmp with a state directory made there; no wallet:
+  tachys tips --state rel-state --json: exit 0 in 119 s
+    verdict agreed; 6 peers heard, 6 groups, no refusals; tip 1950609 dead8c3d7279058c...; checkpoint 17 days old
+    linked 12803 headers from 1937796 (3685368 B, 108659 ms); neighbour cost 6 connections, 4 messages, 27700 B
+    the six: ergo-rust 6.0.7, ergo-rust/0.18.3 6.0.9, ergoref 6.1.2, ergoref 6.1.9, ergoref 6.0.9 twice
+      (the two Rust nodes pushed 50 headers each, all passing); ten other candidates timed out on connect
+  the same from the build machine a minute later: agreed 1950609 dead8c3d..., the same state root, 12803 headers in
+    36752 ms, the same six kinds of peer
+  tachys boxes --node <the well-known node> --state rel-state --ids <six outputs of block 1950607, taken from that node>:
+    exit 0 in 1 s; PROVEN at height 1950609: 4 of 6 boxes unspent, 9.001000000 ERG, 1 token entry; 2 absent;
+    1 request, 403 B sent, 9810 B received
+  the same six from the build machine: the same verdict, word for word
+
+the app (the copy), screens read with uiautomator and driven with adb's taps and text:
+  start: "syncing… · tap to sync", then "synced just now"; New wallet, Restore wallet, Read-only wallet
+  Read-only wallet, for the address of an empty throwaway wallet made on the build machine: card
+    "relcheck  (read-only)", 0.000000 ERG, "no boxes yet"; half a minute later "synced just now"
+  Details: Balance 0.000000 ERG, "every box proven against the peers' agreed tip", Pending none, Boxes none,
+    History "None yet."
+  the app's process id the same from the form to the last screen; no fatal line and no link error in logcat
+
+a mistake of the run, not of the app: the address was first typed into the name field (the first of the two; a name
+  is cut at 40 characters) and a name into the address field. The app refused: "--address is not a mainnet address".
+  That sentence names a command-line option on a screen.
+
+afterwards: the program and its state directory removed from the phone; the copy uninstalled and installed again with
+  no wallet in it; the throwaway wallet deleted from the build machine.
+
+==== not run
+a payment; a wallet with boxes in the app (the box proofs above went through the program, not the app's screens);
+the 64-bit APK on any phone; the screen-lock prompts; the real app; a signed release APK.
+
+
+==== rig, 612b68c: release build; peeryard rig.sh (262e03e), ergo-6.0.8.jar (sha256 e1269f3c...) and
+rig/out/ergo-6.0.8-boxproof.jar (sha256 34c8527f...). One recipe at a time, nothing else running on the machine.
+light-overlay: PASS (135 s). offline-payee: PASS (125 s). dishonest-payer: FAIL (1697 s), as follows.
+(light-wallet and store-forward had passed on fbc8514 earlier the same day: runs/2026-12-31-four-readings.txt.)
+
+==== dishonest-payer, 612b68c: the first thing to go wrong, and what followed from the wait
+
+[dp] 0. setup: a payee and a payer; the fee output's script from the payment that funds the payer
+  payee <address>
+[dp] 1. part 1: the payer proves its box; a second copy of its wallet does too, through B
+  payer: {"checked":[{"state":"proven","confirmations":1,"height":32}]}
+  copy:  {"checked":[{"state":"proven","confirmations":1,"height":28}]}
+[dp] 2. the payer signs 0.1 ERG to the payee offline and hands over the signed payment; the payee keeps it
+  receipt 24f02db4…
+  payee: {"ok":true,"promised":["24f02db4…"],"nanoerg":100000000}
+[dp] 3. the copy spends the same box first: 0.2 ERG to A's address, through B
+  B said {
+  "error" : 400,
+  "reason" : "bad.request",
+  "detail" : "Malformed transaction: Transaction outputs should have creationHeight not exceeding block height.  64 <= 62 is not true, output id: 8765475b…: output ErgoBox(466b15fb…,200000000,ErgoTree(0,WrappedArray(),Right(Consta
+}
+[dp] FAIL: the copy's payment never spent the box
+[dp] 4. the payee asks about its receipt (what accept and wait --receipt read)
+  (tips refused for <scratch>/dishonest-payer/tachys/payee: verdict: NOT TRUSTED (height 129: UnsteadyDifficulty))
+  payee: {"checked":[]}
+  [observe] receipt state: none
+[dp] 5. the payee tries to submit the payment it holds, and syncs
+  (tips refused for <scratch>/dishonest-payer/tachys/payee: verdict: NOT TRUSTED (height 132: UnsteadyDifficulty))
+  outbox: outbox: 1 payment(s) to submit to 10.9.21.1:9021
+  outbox:   1bb85f93… could not be checked: the block the node names does not link onto the agreed tip within 12 blocks; run `tachys tips` again; kept
+  outbox: outbox done: 0 submitted, 0 refused
+  payee dir: <scratch>/dishonest-payer/tachys/payee/outbox:
+  payee dir: 1bb85f93….json
+  (tips refused for <scratch>/dishonest-payer/tachys/payee: verdict: NOT TRUSTED (height 134: UnsteadyDifficulty))
+  status: proof from p2p://10.9.21.1:9021: the block the node names does not link onto the agreed tip within 12 blocks; run `tachys tips` again
+  status: NOT PROVEN by any node given
+  [observe] receipt state after the payee's own attempt: expected
+[dp] 6. part 2: a fresh payer and a copy of it, funded
+  (tips refused for <scratch>/dishonest-payer/tachys/payer3: verdict: NOT TRUSTED (a first run must link the chain to the release checkpoint: 119 of the 120 headers between came, linked and checked; 119 header(s) linked so far are
+  [... the same refusal at each try, 119 headers linked every time, to the end of the recipe ...]
+[dp] FAIL: the copy's payment never spent the box
+[dp] FAIL: the second payer could not prove its box
+[dp] FAIL: the second copy could not prove the box
+[dp] FAIL: the payment never reached a block on A
+[dp] FAIL: the payment was not proven before the split was undone (state none)
+[dp] FAIL: the copy's payment never spent the box on B
+[dp] verdict: FAIL
+[rig] === hook done (verdict: FAIL) ===
+
+node A's blocks in that run, from its log ("New block mined"): 2.01 s apart over heights 1..128;
+  difficulty 1 (nBits 16842752) to height 127; 32 (nBits 18874368) from height 128; 28 from 145; 35 from 161; ...
+the devnet's own settings, in the jar's devnet.conf: epochLength = 16, version2ActivationHeight = 128,
+  version2ActivationDifficultyHex = "20". The rig's configuration for the run sets none of the three.
+the recipe's network file for the wallet: epoch_length 16, v2_activation_height 0, checkpoint at height 8.
+
+==== the change of finding 81, then: every test of the wallet (cargo test -p tachys --lib), with `made_height` answering
+==== the newest header's height as the code did before
+test wallet::tests::a_payment_is_written_as_made_a_few_blocks_under_the_newest_header_so_a_node_behind_takes_it ... FAILED
+test wallet::tests::a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_back ... FAILED
+test wallet::tests::a_payment_is_never_written_as_made_before_a_coin_it_spends ... FAILED
+test wallet::tests::the_height_a_payment_is_written_at_is_under_the_newest_header_and_not_under_a_coin_spent ... FAILED
+test wallet::tests::one_box_near_storage_rent_is_renewed_by_consolidating_and_a_fresh_one_is_not ... FAILED
+test result: FAILED. 79 passed; 5 failed; 1 ignored; 0 measured; 0 filtered out
+and as it is now: all 84 pass.
+
+the jar's own network files: mainnet version2ActivationHeight = 417792; testnet 2147483647; devnet 128.
+
+==== the suite as CI runs it, with the change
+cargo test --workspace --locked --no-fail-fast -- --skip concurrent_readers_over_budget --skip read_frame_body_slow_trickle_beats_the_idle_deadline --skip read_frame_body_steady_slow_sender_survives_many_deadlines
+
+test result: ok. 367 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 23.53s
+test result: ok. 83 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 627 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+test result: ok. 84 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.29s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.14s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.12s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.08s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 12.77s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.73s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.47s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.97s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.39s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.34s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.45s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.48s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 30.71s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.07s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+in all: 1285 passed, 0 failed, 7 ignored. clippy -D warnings and the format check of the four crates: clean. cargo +1.89 check of the four: Finished.
+
+==== rig, with the change: release build of the branch; the same rig, jars and rule. All five, in this order.
+dishonest-payer: INCONCLUSIVE (1152 s): part 1 and the payment of part 2 ran through; the nodes did not reorganise after
+  being joined again, the rig's fault the roadmap names, as on 2026-12-15 and 2026-11-23.
+light-wallet: PASS (137 s). store-forward: PASS (172 s). light-overlay: PASS (132 s). offline-payee: PASS (130 s).
+
+==== dishonest-payer, with the change
+
+[dp] 0. setup: a payee and a payer; the fee output's script from the payment that funds the payer
+[dp] 1. part 1: the payer proves its box; a second copy of its wallet does too, through B
+  payer: {"checked":[{"state":"proven","confirmations":1,"height":28}]}
+  copy:  {"checked":[{"state":"proven","confirmations":2,"height":25}]}
+[dp] 2. the payer signs 0.1 ERG to the payee offline and hands over the signed payment; the payee keeps it
+  payee: {"ok":true,"promised":["1d49e5c1…"],"nanoerg":100000000}
+[dp] 3. the copy spends the same box first: 0.2 ERG to A's address, through B
+  B said "952560b5…"
+[dp] 4. the payee asks about its receipt (what accept and wait --receipt read)
+  payee: {"checked":[{"state":"expected","confirmations":null,"height":70}]}
+  [observe] receipt state: expected
+[dp] 5. the payee tries to submit the payment it holds, and syncs
+  [observe] receipt state after the payee's own attempt: expected
+[dp] 6. part 2: a fresh payer and a copy of it, funded
+  payer: {"checked":[{"state":"proven","confirmations":1,"height":80}]}
+  copy:  {"checked":[{"state":"proven","confirmations":0,"height":77}]}
+[dp] 7. A and B are cut apart; the payer pays the payee 0.1 ERG through A
+  before the split: A 231, B 226, SAME@226:cba0851f5c7
+  receipt 89588edf…; A said "bfc0520a…"
+  payee: {"checked":[{"state":"proven","confirmations":1,"height":285}]}
+  [observe] accept would answer accepted: proven with 1 confirmation(s)
+[dp] 8. A stops mining; the copy spends the same box through B, which mines a longer branch
+  B said "0fd6009a…"
+  heights: A 286, B 350
+[dp] 9. A and B are joined again; A takes B's longer chain
+  DIFF@286:A=2fd969eb…:B=3e28e8ad…; A: the receipt box is still unspent; the payer's box is spent
+[rig] HARNESS-FAIL the reorganisation did not happen: A kept its branch
+[dp] 10. the payee asks about the receipt it had accepted
+  payee: {"checked":[{"state":"proven","confirmations":2,"height":286}]}
+  [observe] receipt state after the reorganisation: proven (undone if the block it was confirmed under is within the payee's stored headers, spent if deeper)
+[dp] verdict: INCONCLUSIVE
+[rig] the harness failed 1 time(s); verdict INCONCLUSIVE -> INCONCLUSIVE; any PASS line above does not count
+[rig] CAUSE (hook) HARNESS: the reorganisation did not happen: A kept its branch
+[rig] === hook done (verdict: INCONCLUSIVE) ===
+
+==== the nodes' logs of the five runs with the change: "creationHeight not exceeding block height"
+dishonest-payer 0, store-forward 0, light-overlay 0, offline-payee 0, light-wallet 1: and that one is not a payment of
+the wallet's. It is node A's own wallet's payment of the recipe's step 2 (1f4ab581…), which node B penalised node A for:
+
+21:17:08.842 INFO  [tor.default-dispatcher-18] o.e.n.ErgoNodeViewSynchronizer - Penalize peer ConnectedPeer(connection: ConnectionId(remote=/100.64.0.1:9021, local=/100.64.0.2:46342, direction=Outgoing) , remote version: Some(6.0.8)) for too costly transaction 1f4ab581… (reason: {})
+org.ergoplatform.validation.MalformedModifierError: Transaction outputs should have creationHeight not exceeding block height.  22 <= 20 is not true, output id: 1f4ab581…: output ErgoBox(9f4163f3…,500000000,ErgoTree(0,WrappedArray(),Right(ConstantNode(SigmaProp(ProveDlog(ECPoint(46b62c,8f25a7,...)))
+21:17:08.844 INFO  [ctor.default-dispatcher-7] o.e.n.peer.PeerManager - /100.64.0.1:9021 penalized, penalty: MisbehaviorPenalty
+[tachys] 2. payment from A's wallet, accepted by receipt over the peer protocol
+  A paid 0.5 ERG, tx 1f4ab581…
+[tachys] 5. tachys pays 0.1 ERG back to A and finds its change
+  signed: tx e913ca00… (1477 B as JSON), 1 inputs, 3 outputs
+  broadcast via http://127.0.0.1:9052: accepted, "e913ca00…"
+  payment e913ca00…: confirmed at height 40 or before
+[tachys] verdict: PASS
+[rig] === hook done (verdict: PASS) ===

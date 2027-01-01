@@ -2090,3 +2090,78 @@ log of 2026-11-15, at a step where only node A's own wallet had paid, cut off be
 other than the v6.0.8 jars (the codec was read against v6.0.10's source; v0.19.0 of the node the copy comes from
 was not tried); a peer answering a header request with megabytes (the test sends a hundred kilobytes); the session
 id as a node reads it, which no log here shows; and everything above that says read, not run.
+
+## 81. A payment written at the newest header's height was refused by a node that had not applied that block yet
+
+Before 0.0.3 the rest of what finding 80 lists as not run was run on its code: the other three fuzz targets, a
+phone, and the rig's other three recipes. Two recipes passed. The third, dishonest-payer, failed, and not by the
+rig's fault that had left it inconclusive before.
+
+**What was wrong.** Every box of a transaction the wallet built, the change and the fee too, was written as made at
+the height of the wallet's newest header (`send.rs`, `chain[0].height`). The reference node takes a transaction only
+if none of its boxes claims a height above the block it would go into, and it means the blocks it has applied, not
+the headers it holds ("Transaction outputs should have creationHeight not exceeding block height"). A node holds a
+header before it has applied the block: for a moment after every block, and for longer when it is slow. Finding 80
+saw this as a penalty between two nodes, and left it. In the recipe the second copy's payment was written at 64 when
+node B had applied blocks to 61 (the rig makes a block every two seconds), and B answered it with 400, "64 <= 62 is
+not true": a node checks a payment against the block that would come next. The payment that was to be the double
+spend was never made.
+
+**What changed.** A transaction's boxes are written as made `MADE_BEHIND`, four, blocks under the newest header
+(`made_height`), and never under the newest of the coins it spends: the chain refuses that as well ("Creation height
+of any output should be not less than" the inputs'), and a node that holds those coins is past their height. It is
+set in one place, after the coins are chosen, for every command that builds a transaction: `send` (signed now,
+signed to hand over, or written as a signing request), `consolidate`, `burn`, and a token fee and its offer. A node
+up to five blocks behind its own headers now takes the payment: ten minutes on mainnet. Four is a choice, not a
+measurement; B was three behind in each case logged here (64 against 61, 32 against 29, 22 against 19).
+
+What it costs: storage rent runs from the height written, so a box the wallet makes reads four blocks older than it
+is, eight minutes in four years. A script that asked for its box to be written at the height it is spent at would
+refuse such a payment; the wallet pays into none of its own accord. The token-fee contract (EIP-31) is not known to
+ask anything of a height, and a payment with a token fee was not made with the new heights, on the rig or anywhere.
+
+**Seen beside it, and left.**
+
+- *A payment of the reference node's own wallet is refused the same way.* In the light-wallet recipe node A's own wallet pays 0.5 ERG, and
+  node B penalises node A for passing that payment on ("22 <= 20"). It was seen with the change above, and the
+  run log of 2026-11-15 has it without. That is between two reference nodes and none of the wallet's doing. The
+  other case finding 80 names, the wallet's own payment, is gone.
+- *Why everything after the refusal failed too.* The recipe waited two minutes for the payment that was never made,
+  and so came to height 128 with wallets still to start. The node's devnet settings put the difficulty from 1 to 32
+  at height 128 (`version2ActivationHeight = 128`, `version2ActivationDifficultyHex = "20"`, in the jar's
+  `devnet.conf`), which is not the first block of one of its epochs of sixteen. The wallet takes a change of
+  difficulty only there, so a wallet that links across 128 refuses the chain (`UnsteadyDifficulty`): a first run
+  could link 119 headers from the checkpoint at 8 and no more, at every try. A wallet that already holds a tip and
+  next looks when the chain is well past 128 does not meet it, which is how the recipe had always passed that
+  height, and did again with the change. On mainnet that height is 417,792, far under any checkpoint a release
+  carries, and testnet's settings never reach theirs (2,147,483,647). The recipes are as they were.
+- *The recipe's second part is inconclusive again*, with the change: the nodes did not reorganise after being
+  joined, the rig's fault the roadmap names, as on 2026-12-15 and 2026-11-23. What the wallet does when a confirmed
+  payment is undone has still not been seen on the rig.
+- *On the phone*, an address field holding something that is no address is answered on the screen with
+  "--address is not a mainnet address": a sentence that names a command-line option. And
+  `./gradlew --offline assembleRelease` fails on the build machine where `assembleDebug` does not (a library the
+  release variant needs was not in Gradle's offline cache); without `--offline` it builds.
+
+**Tests.** `a_payment_is_written_as_made_a_few_blocks_under_the_newest_header_so_a_node_behind_takes_it`,
+`a_payment_is_never_written_as_made_before_a_coin_it_spends` (a coin made at the newest header's height, and one
+made the block before) and `the_height_a_payment_is_written_at_is_under_the_newest_header_and_not_under_a_coin_spent`.
+Two tests of storage rent said a renewed box is written at the newest header's height, and now say four under it.
+With `made_height` made to answer as the code did before, those five fail and the wallet's other 79 pass.
+**Run** (`runs/2026-12-31-before-0.0.3.txt`): on 612b68c, before the change: `box_proof` 40.7 million runs,
+`signed_bytes` 4.8 million, `header` 2.1 million, 600 s each, nothing written to `fuzz/artifacts/` (`peer_message`
+is finding 80's). On a Galaxy Note 2 (Android 7.1.2, 32-bit), mainnet: the core as a program agreed a tip with six
+peers, two of them Rust nodes (`ergo-rust 6.0.7`, `ergo-rust/0.18.3 6.0.9`) and four the reference, linked 12,803
+headers from the checkpoint in 109 s, and proved six boxes of a recent block against that tip (four unspent, two
+absent), the build machine giving the same tip and the same verdict; the app, as the copy that installs beside the
+real one, started, synced, took a read-only wallet for an empty address and showed its balance as proven, with no
+fatal line in the phone's log. The rig, one recipe at a time with nothing else running, on the two v6.0.8 jars:
+light-overlay and offline-payee pass; dishonest-payer fails as above. With the change: the suite as CI runs it on
+1.101.0, 1285 passed, none failed (208 of them the wallet's); clippy and the format check; `cargo +1.89 check` of
+the four crates. The rig again, all five: light-wallet, store-forward, light-overlay and offline-payee pass;
+dishonest-payer's first part runs through, node B taking the second copy's payment, and its second part is
+inconclusive. In the nodes' logs of those five runs no payment of the wallet's is refused for its height.
+**Not run:** the change on a phone, or on mainnet: no payment was made anywhere but the rig. A payment with a token
+fee. A node more than five blocks behind, which refuses as before. The fuzz targets after the change (it touches no
+reader of bytes). The 64-bit app on any phone; a wallet with boxes in the app's screens (the six boxes were proven
+by the program); the screen-lock prompts. Rust 1.98.1, which CI no longer pins. A node other than the v6.0.8 jars.

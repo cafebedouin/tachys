@@ -889,14 +889,14 @@ fn a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_bac
         "the payment, then the old box"
     );
     let me = address(0).script().unwrap();
-    // given back as it was, in a box made now
+    // given back as it was, in a box made now (as a payment writes it: `made_height`)
     let back: Vec<_> = tx
         .outputs
         .iter()
         .filter(|o| o.ergo_tree == me && *o.value.as_u64() == ERG / 10)
         .collect();
     assert_eq!(back.len(), 1, "its own box of change");
-    assert_eq!(back[0].creation_height, now);
+    assert_eq!(back[0].creation_height, now - send::MADE_BEHIND);
     assert_eq!(
         back[0].tokens.as_ref().map(|t| t.as_vec().clone()),
         Some(vec![token(7, 5)])
@@ -911,6 +911,76 @@ fn a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_bac
         "nothing more leaves"
     );
     let _ = std::fs::remove_dir_all(&st);
+}
+
+/// A node takes a payment only if none of its boxes claims a height above the node's next block, and a node knows a
+/// header before it has applied the block. Written at the newest header's height, a payment was refused as
+/// malformed by a node three blocks behind (the rig, 2026-12-31). Every box of it is written a few blocks under.
+#[test]
+fn a_payment_is_written_as_made_a_few_blocks_under_the_newest_header_so_a_node_behind_takes_it() {
+    let st = state("made-under");
+    let now = crate::network::checkpoint_header().height;
+    run(
+        &st,
+        &[
+            "send",
+            "--to",
+            &text(&address(1)),
+            "--nanoerg",
+            &ERG.to_string(),
+        ],
+    )
+    .unwrap();
+    let tx = signed(&st).unwrap();
+    assert_eq!(tx.outputs.len(), 3, "the payee's, the change and the fee");
+    for o in tx.outputs.iter() {
+        assert_eq!(o.creation_height, now - send::MADE_BEHIND);
+    }
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+/// The chain refuses a box written as made before a coin it spends. A coin newer than the few blocks a payment
+/// steps back sets the height, for every box of the payment.
+#[test]
+fn a_payment_is_never_written_as_made_before_a_coin_it_spends() {
+    for (name, made) in [("made-coin-1", 1u32), ("made-coin-0", 0)] {
+        let st = state(name);
+        let now = crate::network::checkpoint_header().height;
+        let fresh = put_box(&st, 5 * ERG, now - made, &[], None);
+        // more than either box holds: both are spent
+        run(
+            &st,
+            &[
+                "send",
+                "--to",
+                &text(&address(1)),
+                "--nanoerg",
+                &(12 * ERG).to_string(),
+            ],
+        )
+        .unwrap();
+        let tx = signed(&st).unwrap();
+        assert!(tx.inputs.iter().any(|i| String::from(i.box_id) == fresh));
+        assert_eq!(tx.inputs.len(), 2);
+        for o in tx.outputs.iter() {
+            assert_eq!(o.creation_height, now - made, "a coin made {made} back");
+        }
+        let _ = std::fs::remove_dir_all(&st);
+    }
+}
+
+#[test]
+fn the_height_a_payment_is_written_at_is_under_the_newest_header_and_not_under_a_coin_spent() {
+    let b = send::MADE_BEHIND;
+    assert_eq!(send::made_height(1000, [900, 10].into_iter()), 1000 - b);
+    assert_eq!(send::made_height(1000, [900, 999].into_iter()), 999);
+    assert_eq!(send::made_height(1000, [1000 - b].into_iter()), 1000 - b);
+    assert_eq!(send::made_height(1000, std::iter::empty()), 1000 - b);
+    // a chain younger than the step back
+    assert_eq!(send::made_height(2, [1].into_iter()), 1);
+    assert_eq!(send::made_height(2, std::iter::empty()), 0);
+    // a coin that claims more than the newest header: the chain's rule is kept, and a node decides
+    assert_eq!(send::made_height(1000, [1003].into_iter()), 1003);
 }
 
 #[test]
@@ -960,7 +1030,7 @@ fn one_box_near_storage_rent_is_renewed_by_consolidating_and_a_fresh_one_is_not(
         .iter()
         .any(|o| o.ergo_tree == address(0).script().unwrap()
             && *o.value.as_u64() == 10 * ERG - FEE
-            && o.creation_height == now));
+            && o.creation_height == now - send::MADE_BEHIND));
     let _ = std::fs::remove_dir_all(&st);
 }
 

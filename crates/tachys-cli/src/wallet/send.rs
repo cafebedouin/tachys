@@ -751,6 +751,22 @@ pub(super) fn payment_built(s: &Wanted) -> Result<Built, Fail> {
     })
 }
 
+/// How far under the wallet's newest header a payment's boxes are written as made.
+pub(super) const MADE_BEHIND: u32 = 4;
+
+/// The height a payment's boxes are written as made at, given the wallet's newest header and the heights written in
+/// the coins it spends. A node takes a payment only if no box of it claims a height above the node's own next block,
+/// and a node has a header before it has applied the block: for a moment after every block, and for several blocks
+/// when it is slow. A payment written at the newest header's height is refused by such a node as malformed ("outputs
+/// should have creationHeight not exceeding block height"), so it is written `MADE_BEHIND` blocks under it. Never
+/// under the newest of the coins spent: the chain refuses that too, and a node that holds those coins is past it.
+/// Storage rent runs from this height, so a box reads `MADE_BEHIND` blocks older than it is: minutes, in four years.
+pub(super) fn made_height(newest: u32, spent: impl Iterator<Item = u32>) -> u32 {
+    newest
+        .saturating_sub(MADE_BEHIND)
+        .max(spent.max().unwrap_or(0))
+}
+
 /// A payment given up as "not included" is still a valid transaction: a node may yet hold it, and so may a payee
 /// handed it offline. The coins it spends count as this wallet's again, so the next payment could be made from
 /// other boxes and both could confirm. So the next payment always spends one coin of every payment given up that
@@ -1152,8 +1168,17 @@ pub(super) fn cmd_send(c: &Ctx, o: Open) -> Ended {
         say!("renewing {} of this wallet's boxes that are near storage rent: their coins come straight back as change", renewed.len());
     }
     crate::out::set("renewed", &renewed);
-    let (height, v_fee, fee) = (s.height, s.v_fee, s.fee);
-    let mut tb = TxBuilder::new(selection.clone(), outs, height, v_fee, addr.clone());
+    let (v_fee, fee) = (s.v_fee, s.fee);
+    // every box of it, the change and the fee too, is written as made at one height: see `made_height`
+    let made = made_height(s.height, selection.boxes.iter().map(|b| b.creation_height));
+    let outs: Vec<ErgoBoxCandidate> = outs
+        .into_iter()
+        .map(|mut o| {
+            o.creation_height = made;
+            o
+        })
+        .collect();
+    let mut tb = TxBuilder::new(selection.clone(), outs, made, v_fee, addr.clone());
     if !burn.is_empty() {
         tb.set_token_burn_permit(burn.clone());
     }
