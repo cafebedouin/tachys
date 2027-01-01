@@ -1,0 +1,362 @@
+The four fuzz targets and the five rig recipes on the working tree at 0.0.3 with sigma-rust taken from
+cafebedouin/sigma-rust (finding 78), 2026-12-15. Box and transaction ids cut short, addresses left out, scratch paths
+replaced.
+
+==== fuzz: cargo +nightly fuzz run TARGET corpus/TARGET seeds/TARGET -- -max_total_time=600, one after another
+(on the fork's branch as first pushed; the revision committed, 9a59066, differs from it in a changelog line and two
+lines of test helpers, and in no line of the library)
+signed_bytes   Done 1655616 runs in 601 second(s)
+box_proof      Done 43210992 runs in 601 second(s)
+peer_message   Done 11480821 runs in 601 second(s)
+header         Done 2587161 runs in 601 second(s)
+nothing written to fuzz/artifacts/
+
+before the fix (main at 9fe27d6, sigma-rust 688511d), the same command:
+box_proof 43377589 runs, peer_message 11595076, header 3192654: no crash
+signed_bytes: AddressSanitizer: stack-overflow, on 3,401 bytes (vectors/transaction-types-nested-deep.bin is the 3,400 after the first)
+
+==== rig: release build at fork revision 9a59066; peeryard rig.sh, ergo-6.0.8.jar (sha256 e1269f3c...) and
+rig/out/ergo-6.0.8-boxproof.jar. One recipe at a time, nothing else running on the machine.
+light-wallet, light-overlay, offline-payee, store-forward: PASS.
+dishonest-payer: INCONCLUSIVE: part 1 ran through; in part 2 the nodes did not reorganise after being joined again
+("A kept its branch"), the rig's fault the roadmap names, and the harness counts nothing of such a run.
+
+==== light-wallet
+[rig] scratch: <scratch>/light-wallet
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/light-wallet/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8-boxproof.jar","B:ergo-6.0.8.jar"],"links":1})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=351406)
+[rig] A pid=351406 cpus_applied=0-11 gc=G1GC
+[rig] launched B (ns=ns_B ip=100.64.0.2 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8.jar pid=351469)
+[rig] B pid=351469 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] B REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <repo>/rig/light-wallet.sh ===
+[tachys] waiting for A to reach height 20 and B to follow
+[tachys] A.h=21 B.h=17 SAME@17
+[tachys] checkpoint height 9, header version 3, peers 100.64.0.1:9021 100.64.0.2:9021 
+[tachys] 1. tip sync
+neighbour cost: 3 connections, 11 messages sent, 3.8 connection-seconds held (failures included), 4301 B received, 2.1 s wall
+  link from 100.64.0.1:9021: 2 header(s), 1374 B, 261 ms
+linked: 2 header(s) from height 9 up to the agreed chain, each with work above the floor and a step the difficulty rule allows (1374 B, 262 ms)
+verdict: Agreed
+tip: height 21 id 8aea9582… (5 s old)
+state root: 91e6607b3b27de2043408b373652f7c69386a9764683250e9d45d0e5c3b0b3e006
+[tachys] 2. payment from A's wallet, accepted by receipt over the peer protocol
+  tachys address: <address>
+  A paid 0.5 ERG, tx e3b2c6b8…
+  fee script taken from the node's payment: 1005040004000e3510020414... (208 hex chars)
+  receipt (box id): 660fc77c…
+    660fc77c…  500000000 nanoERG, proven unspent at 28, confirmations 1 (added)
+  address <address>
+  balance 0.500000000 ERG in 1 boxes, proven at height 28
+  cost: 1 requests, 36 B sent, 822 B received
+[tachys] 3. the same request to the unpatched release node B
+  proof from p2p://100.64.0.2:9021: no box proof in time (does the peer carry the patch?)
+  NOT PROVEN by any node given
+[tachys] 4. how B treated the peer that sent the unknown message
+  B blacklisted peers: {"addresses":[]}
+  B log lines mentioning the message, a penalty or a ban:
+  after:   100.64.0.2:9021        ergoref 6.0.8 answered after 1755 ms, 443 B, 2 headers (2 pass), tip 30, announced 12 ids
+[tachys] 5. tachys pays 0.1 ERG back to A and finds its change
+  balance 0.500000000 ERG in 1 boxes, proven at height 35
+  cost: 2 requests, 36 B sent, 667 B received
+  note: height 35 is above the tip the peers agree on (34); the headers between came from this node alone
+  signed: tx f434f332… (1477 B as JSON), 1 inputs, 3 outputs
+  receipt for the payee (box ids to hand over): 7b805b24…
+  change we will look for ourselves: 0c225872…
+  broadcast via http://127.0.0.1:9052: accepted, "f434f332…"
+  node is 1 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+  payment f434f332…: waiting, 0 block(s) since first checked
+    0c225872…  398900000 nanoERG, seen unspent at 43, above the tip the peers agree on (42): one source, confirmations 0 (added)
+  address <address>
+  balance 0.398900000 ERG in 1 boxes, proven at height 43
+  cost: 2 requests, 132 B sent, 1315 B received
+  note: height 43 is above the tip the peers agree on (42); the headers between came from this node alone
+[tachys] verdict: PASS
+[rig] HEALTH A ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH B ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=2
+[rig] COSTS no recovery events
+[rig] === hook done (verdict: PASS) ===
+[rig] all nodes stopped
+
+==== light-overlay
+[rig] scratch: <scratch>/light-overlay
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/light-overlay/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8.jar","T1:ergo-6.0.8.jar","T2:ergo-6.0.8.jar"],"links":2})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8.jar pid=354020)
+[rig] A pid=354020 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <repo>/rig/light-overlay.sh ===
+[overlay] A at height 20; A is 10.9.20.1 to T1; T1 is 10.9.21.1 to T2
+[overlay] 0. control: T2 has no route to the full node
+    10.9.20.1:9021         -- connect: Network is unreachable (os error 101) (held 0 ms)
+  no peer pushed a usable tip
+  verdict: NOT TRUSTED (no tip heard)
+[overlay] 1. T1 syncs from the full node
+  linked: 3 header(s) from height 8 up to the agreed chain, each with work above the floor and a step the difficulty rule allows (1658 B, 257 ms)
+  verdict: Agreed
+  tip: height 21 id db6e24fb… (4 s old)
+  state root: 91e6607b3b27de2043408b373652f7c69386a9764683250e9d45d0e5c3b0b3e006
+[overlay] 2. T1 serves; T2 syncs from T1 only
+  neighbour cost: 1 connections, 0 messages sent, 0.3 connection-seconds held (failures included), 3096 B received, 0.3 s wall
+    link from 10.9.21.1:9030: 3 header(s), 4298 B, 254 ms
+  linked: 3 header(s) from height 8 up to the agreed chain, each with work above the floor and a step the difficulty rule allows (4298 B, 259 ms)
+  verdict: Agreed
+  tip: height 21 id db6e24fb… (8 s old)
+  state root: 91e6607b3b27de2043408b373652f7c69386a9764683250e9d45d0e5c3b0b3e006
+  T2's tip equals T1's: 21 db6e24fb…
+  and the full node has that header at that height: yes
+  T1: tachys serve (devnet): 14 headers 8..21 on 10.9.21.1:9030 for 12 s
+  T1: served: 2 connections, 2 sync pushes, 1 header requests (3 headers), 0 parcels taken, 0 proofs relayed, 0 reloads, 7394 B sent
+[overlay] 3. control: T1 serves a chain with one broken header; T2 must refuse it
+  tip at height 21 (difficulty 1) not agreed on: Short { have: 7, want: 10 }
+  
+  1 peers pushed a tip; 0 network groups have reached the agreed tip; off-chain: []
+  neighbour cost: 2 connections, 3 messages sent, 0.5 connection-seconds held (failures included), 6993 B received, 0.5 s wall
+  verdict: NOT TRUSTED (height 21: Short { have: 7, want: 10 })
+  T1: serving a TAMPERED chain (control): header at height 14 has a flipped nonce
+  T1: tachys serve (devnet): 14 headers 8..21 on 10.9.21.1:9030 for 12 s
+  T1: served: 2 connections, 2 sync pushes, 3 header requests (3 headers), 0 parcels taken, 0 proofs relayed, 0 reloads, 6993 B sent
+[overlay] 4. a serving wallet that keeps syncing serves a tip that moves
+  T2 saw height 21 from T1, then height 39 after T1 had synced three more times (node is at 41)
+[overlay] verdict: PASS
+[rig] HEALTH A ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=1
+[rig] COSTS no recovery events
+[rig] === hook done (verdict: PASS) ===
+[rig] all nodes stopped
+
+==== offline-payee
+[rig] scratch: <scratch>/offline-payee
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/offline-payee/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8-boxproof.jar","T1:ergo-6.0.8-boxproof.jar","T2:ergo-6.0.8-boxproof.jar","T3:ergo-6.0.8-boxproof.jar"],"links":3})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=355882)
+[rig] A pid=355882 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <repo>/rig/offline-payee.sh ===
+[op] 1. the payer wallet is funded and proves its box (online, from the node)
+  payer: balance 0.500000000 ERG in 1 boxes, proven at height 36
+[op] 2. the relaying wallet syncs and serves, with proof relay on
+[op] 3. the payee has no route to the node; it syncs from the relaying wallet and makes an address
+  payee -> node directly: verdict: NOT TRUSTED (no tip heard)
+  verdict: Agreed
+  tip: height 37 id 686085ff… (8 s old)
+[op] 4. the payer pays the payee 0.1 ERG, submitting over the peer protocol, and gives it the receipt
+  receipt: 3b417e4a…
+    1e7684bd… delivered on request (2 messages sent, 1064 ms held)
+  outbox done: 1 submitted, 0 refused
+  the receipt box is on chain
+[op] 5. the payee checks the receipt through the relaying wallet
+  node is 5 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+    3b417e4a…  100000000 nanoERG, seen unspent at 42, above the tip the peers agree on (37): one source, confirmations 0 (added)
+  address <address>
+  balance 0.100000000 ERG in 1 boxes, proven at height 42
+  cost: 6 requests, 36 B sent, 16066 B received
+  note: height 42 is above the tip the peers agree on (37); the headers between came from this node alone
+[op] 6. control: a made-up receipt asked through the relay is proven absent
+  node is 1 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+    00000000…  ABSENT at height 43: not accepted
+  address <address>
+  relay: tachys serve (devnet): 30 headers 8..37 on 10.9.22.1:9030 for 150 s
+  relaying wallet stopped: 0 listener(s) left on its port
+[op] 7. control: a serving wallet without relay on gives the payee nothing
+  proof from p2p://10.9.22.1:9030: no box proof in time (does the peer carry the patch?)
+  NOT PROVEN by any node given
+  no-relay: tachys serve (devnet): 30 headers 8..37 on 10.9.22.1:9030 for 14 s
+  no-relay: served: 1 connections, 1 sync pushes, 0 header requests (0 headers), 0 parcels taken, 0 proofs relayed, 0 reloads, 6616 B sent
+[op] verdict: PASS
+[rig] HEALTH A ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=1
+[rig] COSTS no recovery events
+[rig] === hook done (verdict: PASS) ===
+[rig] all nodes stopped
+
+==== store-forward
+[rig] scratch: <scratch>/store-forward
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/store-forward/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8-boxproof.jar","T1:ergo-6.0.8-boxproof.jar","T2:ergo-6.0.8-boxproof.jar"],"links":3})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=358215)
+[rig] A pid=358215 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <repo>/rig/store-forward.sh ===
+[sf] 1. online: the payer wallet is created, paid by the node's wallet, and proves its box
+  balance 0.500000000 ERG in 1 boxes, proven at height 26
+  cost: 1 requests, 36 B sent, 400 B received
+[sf] 2. the payer loses its connection to the node
+[rig] partition A<->T2 (100% loss)
+  payer -> node: verdict: NOT TRUSTED (no tip heard)
+[sf] 3. offline, the payer signs 0.1 ERG to the node's address and writes a parcel
+  signed: tx e482d2a8… (1477 B as JSON), 1 inputs, 3 outputs
+  receipt for the payee (box ids to hand over): e3b55349…
+  change we will look for ourselves: 9ab7a0a5…
+  parcel written to <scratch>/store-forward/tachys/parcel.json (291 B of transaction); hand it to any wallet that can reach the network
+[sf] 4. the carrier wallet syncs, serves, and takes the parcel from the payer
+  handed to 10.9.21.1:9030: it acknowledged tx e482d2a8… (2250 B)
+  carrier: tachys serve (devnet): 10 headers 19..28 on 10.9.21.1:9030 for 10 s
+  carrier: served: 1 connections, 1 sync pushes, 0 header requests (0 headers), 1 parcels taken, 0 proofs relayed, 0 reloads, 2216 B sent
+[sf] 4b. controls: a carrier must refuse bad parcels before anything reaches the node
+  handed to 10.9.21.1:9030: it acknowledged tx e482d2a8… (675 B)
+  [badproof] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [badproof]   e482d2a8… REFUSED before submission: spending proof or balance check failed: ReducedToFalse(0, VerificationResult { result: false, cost: 0, diag: ReductionDiagnosticInfo { env: Env { store: {} }, pretty_printed_expr: None } }); dropped
+  [badproof] outbox done: 0 submitted, 1 refused
+  handed to 10.9.21.1:9030: it acknowledged tx 4a17ca55… (675 B)
+  [badinput] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [badinput]   4a17ca55… REFUSED before submission: input 1e84df18c0ae6e5f is not an unspent box at height 40; dropped
+  [badinput] outbox done: 0 submitted, 1 refused
+  node mempool holds the payment: no
+[sf] 5. the carrier submits what it carries to the node over the peer protocol
+  outbox: 1 payment(s) to submit to 10.9.20.1:9021
+    e482d2a8… checked: inputs proven unspent at height 41, spending proofs verify
+    e482d2a8… delivered on request (2 messages sent, 1059 ms held)
+  outbox done: 1 submitted, 0 refused
+[sf] 6. the payment confirms
+  node's wallet sees tx e482d2a8… with 2 confirmation(s)
+[sf] 6b. control: the same parcel handed over again after it confirmed is refused as already on chain
+  handed to 10.9.21.1:9030: it acknowledged tx e482d2a8… (2250 B)
+  [replay] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [replay]   e482d2a8… REFUSED before submission: already on chain (an output exists at height 48); dropped
+  [replay] outbox done: 0 submitted, 1 refused
+[sf] 7. the payer reconnects and finds its change without asking for it by address
+[rig] heal A<->T2
+  payment e482d2a8…: confirmed at height 50 or before
+    9ab7a0a5…  398900000 nanoERG, proven unspent at 50, confirmations 1 (added)
+  address <address>
+  balance 0.398900000 ERG in 1 boxes, proven at height 50
+  cost: 1 requests, 132 B sent, 1219 B received
+[sf] verdict: PASS
+[rig] HEALTH A ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=1
+[rig] COSTS heal A-T2: censored endpoint_down
+[rig] === hook done (verdict: PASS) ===
+[rig] all nodes stopped
+
+==== dishonest-payer
+[rig] scratch: <scratch>/dishonest-payer
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/dishonest-payer/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8-boxproof.jar","B:ergo-6.0.8-boxproof.jar","T1:ergo-6.0.8-boxproof.jar","T2:ergo-6.0.8-boxproof.jar"],"links":3})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=360591)
+[rig] A pid=360591 cpus_applied=0-11 gc=G1GC
+[rig] launched B (ns=ns_B ip=100.64.0.2 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=360655)
+[rig] B pid=360655 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] B REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <repo>/rig/dishonest-payer.sh ===
+[dp] 0. setup: a payee and a payer; the fee output's script from the payment that funds the payer
+  payee <address>
+[dp] 1. part 1: the payer proves its box; a second copy of its wallet does too, through B
+  payer: {"checked":[{"state":"proven","confirmations":1,"height":29}]}
+  copy:  {"checked":[{"state":"proven","confirmations":1,"height":30}]}
+[dp] 2. the payer signs 0.1 ERG to the payee offline and hands over the signed payment; the payee keeps it
+  receipt 52bd28f8…
+  payee: {"ok":true,"promised":["52bd28f8…"],"nanoerg":100000000}
+[dp] 3. the copy spends the same box first: 0.2 ERG to A's address, through B
+  B said "48983910…"
+  A: the payer's box is spent
+[dp] 4. the payee asks about its receipt (what accept and wait --receipt read)
+  payee: {"checked":[{"state":"expected","confirmations":null,"height":76}]}
+  [observe] receipt state: expected
+[dp] 5. the payee tries to submit the payment it holds, and syncs
+  outbox: outbox: 1 payment(s) to submit to 10.9.21.1:9021
+  outbox:   49548f4e… could not be checked: input 227a3904ebebb93e is not an unspent box at height 77; kept, for this wallet's own sync to judge
+  outbox: outbox done: 0 submitted, 0 refused
+  payee dir: <scratch>/dishonest-payer/tachys/payee/outbox:
+  payee dir: 49548f4e….json
+  status: node is 1 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+  status:   52bd28f8…  expected from our own payment, not on chain yet at 79
+  status:   227a3904…  ABSENT at height 79: not accepted
+  status: address <address>
+  status: balance 0.000000000 ERG in 0 boxes, proven at height 79
+  status: cost: 2 requests, 68 B sent, 987 B received
+  status: note: height 79 is above the tip the peers agree on (78); the headers between came from this node alone
+  [observe] receipt state after the payee's own attempt: expected
+[dp] 6. part 2: a fresh payer and a copy of it, funded
+  payer: {"checked":[{"state":"proven","confirmations":1,"height":87}]}
+  copy:  {"checked":[{"state":"proven","confirmations":0,"height":84}]}
+[dp] 7. A and B are cut apart; the payer pays the payee 0.1 ERG through A
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: a link of A B is still not connected after the re-dials
+  before the split: A 238, B 233, SAME@233:2e481d5c7c3
+[rig] partition A<->B (100% loss) (split for the reorganisation)
+  receipt ad223332…; A said "929aeac3…"
+  A: the receipt box is on chain by height 241
+  payee: {"checked":[{"state":"proven","confirmations":1,"height":286}]}
+  [observe] accept would answer accepted: proven with 1 confirmation(s)
+[dp] 8. A stops mining; the copy spends the same box through B, which mines a longer branch
+[mine] stop_mining(A)
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=372611)
+[rig] A pid=372611 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] relaunch A: stop 0.5s, full height 287 before the stop, 287 after the reload
+[mine] start_mining(B poll=2s)
+[rig] launched B (ns=ns_B ip=100.64.0.2 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=373141)
+[rig] B pid=373141 cpus_applied=0-11 gc=G1GC
+[rig] B REST up
+[rig] relaunch B: stop 0.5s, full height 233 before the stop, 233 after the reload
+  B said "c2188c68…"
+  heights: A 287, B 355
+[dp] 9. A and B are joined again; A takes B's longer chain
+[rig] heal A<->B (rejoin)
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: link A<->T1 not connected; re-dialled T1 from A
+[rig] relink: link B<->T2 not connected; re-dialled T2 from B
+[rig] relink: a link of A B is still not connected after the re-dials
+  DIFF@287:A=8972cbcf…:B=ab85df1f…; A: the receipt box is still unspent; the payer's box is spent
+[rig] HARNESS-FAIL the reorganisation did not happen: A kept its branch
+[dp] 10. the payee asks about the receipt it had accepted
+  payee: {"checked":[{"state":"proven","confirmations":2,"height":287}]}
+  [observe] receipt state after the reorganisation: proven (undone if the block it was confirmed under is within the payee's stored headers, spent if deeper)
+  status:   ad223332…  100000000 nanoERG, proven unspent at 287, confirmations 2
+  status:   52bd28f8…  expected from our own payment, not on chain yet at 287
+  status:   227a3904…  ABSENT at height 287: not accepted
+  status: address <address>
+  status: balance 0.100000000 ERG in 1 boxes, proven at height 287
+  status: cost: 1 requests, 100 B sent, 1176 B received
+[dp] verdict: INCONCLUSIVE
+[rig] HEALTH A ok launches=2 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH B ok launches=2 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=2
+[rig] the harness failed 1 time(s); verdict INCONCLUSIVE -> INCONCLUSIVE; any PASS line above does not count
+[rig] CAUSE (hook) HARNESS: the reorganisation did not happen: A kept its branch
+[rig] CAUSE NODE_DOWN: T1[down] headers=-:- full=-:- peers=- mining=-; T2[down] headers=-:- full=-:- peers=- mining=-
+[rig] COSTS relaunch A (mining=false poll=cfg): censored next_event; relaunch B (mining=true poll=2s): censored next_event; heal A-B (rejoin): censored never_agreed
+[rig] === hook done (verdict: INCONCLUSIVE) ===
+[rig] all nodes stopped

@@ -38,8 +38,12 @@ pub fn path(state: &str) -> String {
 pub fn log_path(state: &str) -> String {
     format!("{state}/payments.log")
 }
+/// Is there a policy? Only a file that is not there is none. One that is there and cannot be looked at or followed (a
+/// link that leads nowhere, a directory that may not be searched) is a policy that cannot be read, and `reserve` signs
+/// nothing while it is so. Until finding 80 this asked whether the file "exists", which is also no for those, and
+/// then the wallet signed as one with no policy.
 pub fn present(state: &str) -> bool {
-    std::path::Path::new(&path(state)).exists()
+    !matches!(std::fs::symlink_metadata(path(state)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// A policy file's text as JSON, with a name written twice in one object refused: a JSON reader keeps the last of
@@ -308,6 +312,25 @@ mod tests {
             "{}\n",
             serde_json::json!({ "at": NOW - ago, "nanoerg": nano })
         )
+    }
+
+    /// A policy file that is there and cannot be read is a policy, and nothing is signed. A link named `policy.json`
+    /// that leads nowhere "does not exist" to a plain look, and until finding 80 the wallet then signed as one with
+    /// no policy at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_that_cannot_be_followed_is_a_policy_and_not_none() {
+        let st = std::env::temp_dir().join(format!("tachys-policy-{}-link", std::process::id()));
+        let _ = std::fs::remove_dir_all(&st);
+        std::fs::create_dir_all(&st).unwrap();
+        let st = st.to_string_lossy().to_string();
+        assert!(!present(&st), "no file: no policy");
+        assert_eq!(reserve(&st, &ask(1), true), Ok(false));
+        std::os::unix::fs::symlink(format!("{st}/nowhere"), path(&st)).unwrap();
+        assert!(present(&st));
+        let refused = reserve(&st, &ask(1), true).unwrap_err();
+        assert!(refused.contains("cannot be read"), "{refused}");
+        let _ = std::fs::remove_dir_all(&st);
     }
 
     #[test]

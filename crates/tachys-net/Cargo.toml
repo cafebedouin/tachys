@@ -9,6 +9,7 @@ license = "CC0-1.0"
 [dependencies]
 # the frame's checksum (the first four bytes of Blake2b-256); the signing library brings the same crate
 blake2 = "0.10"
+getrandom = "0.2"
 # `rt`: the serving side starts a task for each peer (the vendored codec used to turn it on for us)
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt"] }
 
@@ -20,6 +21,10 @@ ergo-primitives = { path = "../../vendor/arkadianet-codec/ergo-primitives" }
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
 tachys-verify = { path = "../tachys-verify" }
 ergo-ser = { path = "../../vendor/arkadianet-codec/ergo-ser" }
-ergo-chain-types = { git = "https://github.com/ergoplatform/sigma-rust", rev = "688511dff3e3436dfdd6bd368e3eeef6f67d59e9" }
-sigma-ser = { git = "https://github.com/ergoplatform/sigma-rust", rev = "688511dff3e3436dfdd6bd368e3eeef6f67d59e9" }
-ergo-nipopow = { git = "https://github.com/ergoplatform/sigma-rust", rev = "688511dff3e3436dfdd6bd368e3eeef6f67d59e9" }
+ergo-chain-types = { git = "https://github.com/cafebedouin/sigma-rust", rev = "9a590665c2f573026eb3c58be43665cd2bc15a84" }
+sigma-ser = { git = "https://github.com/cafebedouin/sigma-rust", rev = "9a590665c2f573026eb3c58be43665cd2bc15a84" }
+ergo-nipopow = { git = "https://github.com/cafebedouin/sigma-rust", rev = "9a590665c2f573026eb3c58be43665cd2bc15a84" }
+
+# The workspace's lints (the root Cargo.toml): no `unsafe` in this crate, as there is none.
+[lints]
+workspace = true

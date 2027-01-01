@@ -3,6 +3,7 @@ name        = "ergo-p2p"
 description = "Ergo P2P protocol stack for the Rust node: framed-message TCP connections, handshake, peer manager with throughput-aware partitioning, address book persistence, modifier inventory + delivery tracking, and the per-peer sync state."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish    = false
@@ -12,6 +13,7 @@ ergo-primitives = { workspace = true }
 ergo-ser        = { workspace = true }
 redb            = { workspace = true, features = ["logging"] }
 thiserror       = { workspace = true }
+bytes           = { workspace = true }
 tokio           = { workspace = true, features = ["net", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
 tracing         = { workspace = true }
 
@@ -22,5 +24,9 @@ test-helpers = []
 
 [dev-dependencies]
 hex      = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["net", "io-util", "time", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

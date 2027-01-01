@@ -20,6 +20,9 @@
 //! - [`ErgoAddressEncoder.scala`](https://github.com/ergoplatform/ergo/blob/master/ergo-core/src/main/scala/org/ergoplatform/ErgoAddressEncoder.scala)
 //! - [`P2PKAddress` / `Pay2SAddress`](https://github.com/ergoplatform/sigma-rust/blob/develop/ergotree-ir/src/chain/address.rs)
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
 use ergo_primitives::digest::blake2b256;
 use ergo_primitives::group_element::GroupElement;
 
@@ -57,8 +60,9 @@ const CHECKSUM_LEN: usize = 4;
 /// bare `SigmaPropConst(ProveDlog(_))` with no segregated constants,
 /// otherwise P2S over the verbatim `ergo_tree_bytes`.
 ///
-/// `ergo_tree_bytes` must be the canonical wire bytes of `tree` (the
-/// caller normally has these from `ErgoBoxCandidate::ergo_tree_bytes`).
+/// `ergo_tree_bytes` must be the proposition bytes represented by `tree`.
+/// `ErgoBoxCandidate::ergo_tree_bytes` retains accepted received bytes; they can
+/// differ from canonical reserialization. P2S embeds the supplied bytes verbatim.
 pub fn encode_address(network: NetworkPrefix, tree: &ErgoTree, ergo_tree_bytes: &[u8]) -> String {
     if let Some(pubkey) = detect_p2pk(tree) {
         encode_p2pk(network, pubkey)
@@ -76,8 +80,11 @@ fn detect_p2pk(tree: &ErgoTree) -> Option<&GroupElement> {
     match &tree.body {
         Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge)),
-        } => Some(ge),
+            val: SigmaValue::SigmaProp(prop),
+        } => match &**prop {
+            SigmaBoolean::ProveDlog(ge) => Some(ge),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -96,13 +103,101 @@ fn encode_p2pk(network: NetworkPrefix, pubkey: &GroupElement) -> String {
 /// owns that. Useful for re-encoding already-validated tree bytes without a
 /// re-parse, and for tests that need a P2S address over a deliberately
 /// malformed script.
+///
+/// Base58 takes time quadratic in the length of its input, and a few hundred
+/// scripts account for nearly every box, so the addresses of the scripts
+/// encoded most recently are kept (`EncodedScripts`).
 pub fn encode_p2s(network: NetworkPrefix, ergo_tree_bytes: &[u8]) -> String {
+    if !(KEPT_SCRIPT_MIN_BYTES..=KEPT_SCRIPT_MAX_BYTES).contains(&ergo_tree_bytes.len()) {
+        return encode_p2s_bytes(network, ergo_tree_bytes);
+    }
+    let encoded = EncodedScripts::shared();
+    if let Some(address) = encoded.get(network, ergo_tree_bytes) {
+        return address;
+    }
+    let address = encode_p2s_bytes(network, ergo_tree_bytes);
+    encoded.put(network, ergo_tree_bytes, &address);
+    address
+}
+
+/// The P2S address of `ergo_tree_bytes`, computed.
+fn encode_p2s_bytes(network: NetworkPrefix, ergo_tree_bytes: &[u8]) -> String {
     let header = network.as_byte() | TYPE_P2S;
     let mut buf = Vec::with_capacity(1 + ergo_tree_bytes.len() + CHECKSUM_LEN);
     buf.push(header);
     buf.extend_from_slice(ergo_tree_bytes);
     append_checksum(&mut buf);
     bs58::encode(&buf).into_string()
+}
+
+/// Scripts shorter than this encode in well under a microsecond and are not
+/// kept.
+const KEPT_SCRIPT_MIN_BYTES: usize = 48;
+
+/// Longest script [`encode_p2s`] keeps: a box script fits in a box of at most
+/// 4 KiB. Longer scripts, which only reach `encode_p2s` from requests such as
+/// the script routes and the compiler, are encoded each time.
+const KEPT_SCRIPT_MAX_BYTES: usize = 4096;
+
+/// Slots in [`EncodedScripts`]. A kept script is at most
+/// [`KEPT_SCRIPT_MAX_BYTES`] and its address about 1.4 times that, so the
+/// table holds about 5 MiB at the very most and a few hundred KiB with the
+/// scripts in common use.
+const KEPT_SCRIPTS: usize = 512;
+
+/// P2S addresses [`encode_p2s`] computed, by network and script bytes.
+///
+/// A fixed table with one slot per hash value: an address takes the slot its
+/// script hashes to and replaces what was there, so the table never grows.
+struct EncodedScripts {
+    /// Keyed per process, so no peer can choose scripts that share a slot.
+    hasher: RandomState,
+    slots: Box<[Mutex<Option<EncodedScript>>]>,
+}
+
+struct EncodedScript {
+    network: NetworkPrefix,
+    script: Box<[u8]>,
+    address: Box<str>,
+}
+
+impl EncodedScripts {
+    fn new(slots: usize) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+        }
+    }
+
+    fn shared() -> &'static Self {
+        static ENCODED: OnceLock<EncodedScripts> = OnceLock::new();
+        ENCODED.get_or_init(|| Self::new(KEPT_SCRIPTS))
+    }
+
+    fn slot(&self, network: NetworkPrefix, script: &[u8]) -> MutexGuard<'_, Option<EncodedScript>> {
+        let at = self.hasher.hash_one((network.as_byte(), script)) as usize % self.slots.len();
+        // A slot holds a whole entry or none, so one a panic left is usable.
+        self.slots[at]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get(&self, network: NetworkPrefix, script: &[u8]) -> Option<String> {
+        match &*self.slot(network, script) {
+            Some(kept) if kept.network == network && *kept.script == *script => {
+                Some(kept.address.as_ref().to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn put(&self, network: NetworkPrefix, script: &[u8], address: &str) {
+        *self.slot(network, script) = Some(EncodedScript {
+            network,
+            script: script.into(),
+            address: address.into(),
+        });
+    }
 }
 
 /// P2SH content length: 24 bytes = 192 bits, Scala `ErgoAddressEncoder.hash192`
@@ -152,6 +247,8 @@ pub enum AddressDecodeError {
     Base58(String),
     #[error("address too short ({0} bytes; need at least 5)")]
     TooShort(usize),
+    #[error("address too long ({0} characters; at most {MAX_ADDRESS_LENGTH})")]
+    TooLong(usize),
     #[error("invalid checksum")]
     BadChecksum,
     #[error("network mismatch: expected {expected:?}, header byte 0x{actual:02x}")]
@@ -167,7 +264,21 @@ pub enum AddressDecodeError {
 const P2PK_BODY_PREFIX: [u8; 3] = [0x00, 0x08, 0xCD];
 const P2PK_PUBKEY_LEN: usize = 33;
 
-/// Decode an Ergo address string into its canonical `ErgoTree` bytes.
+/// Longest address text the decoders read. The address of a script that fills
+/// a box of the maximum size (4,096 bytes) has about 5,600 characters.
+pub const MAX_ADDRESS_LENGTH: usize = 6_400;
+
+/// The bytes of an address text, checksum included.
+fn decode_base58(s: &str) -> Result<Vec<u8>, AddressDecodeError> {
+    if s.len() > MAX_ADDRESS_LENGTH {
+        return Err(AddressDecodeError::TooLong(s.len()));
+    }
+    bs58::decode(s)
+        .into_vec()
+        .map_err(|e| AddressDecodeError::Base58(e.to_string()))
+}
+
+/// Decode an Ergo address string into its proposition bytes.
 ///
 /// - **P2PK** (`type=0x01`): bytes are reconstructed as the canonical
 ///   `[0x00, 0x08, 0xCD, ...pubkey_33B]` (no version, no size, no
@@ -185,9 +296,7 @@ pub fn decode_address_to_tree_bytes(
     s: &str,
     network: NetworkPrefix,
 ) -> Result<Vec<u8>, AddressDecodeError> {
-    let raw = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| AddressDecodeError::Base58(e.to_string()))?;
+    let raw = decode_base58(s)?;
     if raw.len() < 1 + CHECKSUM_LEN {
         return Err(AddressDecodeError::TooShort(raw.len()));
     }
@@ -222,7 +331,7 @@ pub fn decode_address_to_tree_bytes(
 }
 
 /// Decode an address and return its `tree_hash` — the blake2b256 of the
-/// canonical `ErgoTree` bytes. This is the redb key for the indexer's
+/// decoded proposition bytes (verbatim for P2S). This is the indexer's key for
 /// `INDEXED_ADDRESS` table; the balance / byAddress routes look up
 /// records by this hash.
 ///
@@ -256,9 +365,7 @@ pub fn decode_address_content_bytes(
     s: &str,
     network: NetworkPrefix,
 ) -> Result<Vec<u8>, AddressDecodeError> {
-    let raw = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| AddressDecodeError::Base58(e.to_string()))?;
+    let raw = decode_base58(s)?;
     if raw.len() < 1 + CHECKSUM_LEN {
         return Err(AddressDecodeError::TooShort(raw.len()));
     }
@@ -311,9 +418,7 @@ pub fn decode_p2pk_address(
     s: &str,
     network: NetworkPrefix,
 ) -> Result<[u8; 33], AddressDecodeError> {
-    let raw = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| AddressDecodeError::Base58(e.to_string()))?;
+    let raw = decode_base58(s)?;
     if raw.len() < 1 + CHECKSUM_LEN {
         return Err(AddressDecodeError::TooShort(raw.len()));
     }
@@ -394,10 +499,15 @@ pub fn build_p2pk_tree_bytes(pubkey: &[u8; 33]) -> Result<Vec<u8>, AddressDecode
         version: 0,
         has_size: false,
         constant_segregation: false,
+        reserved_header_bits: 0,
+        has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(*pubkey))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(*pubkey)).into(),
+            ),
         },
     };
     let mut w = VlqWriter::new();
@@ -410,8 +520,11 @@ pub fn build_p2pk_tree_bytes(pubkey: &[u8; 33]) -> Result<Vec<u8>, AddressDecode
 ///
 /// Inspects the `ergo_tree_bytes` for a P2PK pattern (no segregated
 /// constants, body = `SigmaPropConst(ProveDlog(_))`); on match emits
-/// a P2PK address, else a P2S address wrapping the verbatim bytes.
-/// Matches Scala `ErgoAddressEncoder.fromProposition` routing.
+/// a P2PK address, else a P2S address wrapping the tree's bytes as they are.
+/// Bytes after the tree are not part of it. Matches Scala
+/// `ErgoAddressEncoder.fromProposition` routing.
+///
+/// A tree of more than 4,096 bytes, the most a box can hold, has no address.
 pub fn encode_address_from_tree_bytes(
     network: NetworkPrefix,
     ergo_tree_bytes: &[u8],
@@ -419,7 +532,15 @@ pub fn encode_address_from_tree_bytes(
     use ergo_primitives::reader::VlqReader;
     let mut r = VlqReader::new(ergo_tree_bytes);
     let tree = crate::ergo_tree::read_ergo_tree(&mut r)?;
-    Ok(encode_address(network, &tree, ergo_tree_bytes))
+    let tree_bytes = &ergo_tree_bytes[..r.position()];
+    if tree_bytes.len() > crate::ergo_tree::MAX_PROPOSITION_BYTES {
+        return Err(ergo_primitives::reader::ReadError::InvalidData(format!(
+            "a script of {} bytes has no address, a box holds at most {}",
+            tree_bytes.len(),
+            crate::ergo_tree::MAX_PROPOSITION_BYTES
+        )));
+    }
+    Ok(encode_address(network, &tree, tree_bytes))
 }
 
 #[cfg(test)]
@@ -456,12 +577,15 @@ mod tests {
             version: 0,
             has_size: false,
             constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: Vec::new(),
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    pubkey,
-                ))),
+                val: SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey)).into(),
+                ),
             },
         };
         let mut w = VlqWriter::new();
@@ -512,17 +636,20 @@ mod tests {
             version: 0,
             has_size: false,
             constant_segregation: true,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![(
                 SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             )],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                val: SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             },
         };
         let bytes = hex::decode(tree_bytes_hex).unwrap();
@@ -557,6 +684,32 @@ mod tests {
     //
     // Decode-side tests: the decoder is invoked on encoder output and
     // the recovered tree bytes are compared against what went in.
+
+    #[test]
+    fn an_address_covers_the_tree_and_nothing_after_it() {
+        // `true` as a P2S script, then with other bytes behind it.
+        let tree = hex::decode("10010101d17300").unwrap();
+        let address = encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &tree).unwrap();
+        for tail in [1usize, 100, 1 << 20] {
+            let mut longer = tree.clone();
+            longer.resize(tree.len() + tail, 0x01);
+            assert_eq!(
+                encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &longer).unwrap(),
+                address
+            );
+        }
+        // Nor does a script of any size become an address: a byte collection of 1 MiB.
+        let mut huge = vec![0x00, 0x0e, 0x80, 0x80, 0x40];
+        huge.resize(huge.len() + (1 << 20), 0x01);
+        assert!(encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &huge).is_err());
+        // Nor one kept unread because of its size field: 4,096 bytes, and one more.
+        for (declared, fits) in [([0xfd, 0x1f], true), ([0xfe, 0x1f], false)] {
+            let mut sized = vec![0x08, declared[0], declared[1]];
+            sized.resize(4096 + usize::from(!fits), 0x01);
+            let address = encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &sized);
+            assert_eq!(address.is_ok(), fits, "{address:?}");
+        }
+    }
 
     #[test]
     fn decode_p2pk_returns_canonical_tree_bytes() {
@@ -615,17 +768,20 @@ mod tests {
             version: 0,
             has_size: false,
             constant_segregation: true,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![(
                 SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             )],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                val: SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             },
         };
         let bytes = hex::decode(tree_bytes_hex).unwrap();
@@ -695,6 +851,21 @@ mod tests {
     }
 
     #[test]
+    fn address_of_a_script_as_large_as_a_box_still_decodes() {
+        let tree = vec![0xff; 4_096];
+        let address = encode_p2s(NetworkPrefix::Testnet, &tree);
+        assert!(
+            address.len() < MAX_ADDRESS_LENGTH - 500,
+            "{}",
+            address.len()
+        );
+        assert_eq!(
+            decode_address_to_tree_bytes(&address, NetworkPrefix::Testnet).unwrap(),
+            tree
+        );
+    }
+
+    #[test]
     fn encode_p2sh_mainnet_shape_and_checksum() {
         // Structural check independent of any oracle: 29 raw bytes,
         // header = mainnet|0x02, content = blake2b256(prop)[..24],
@@ -745,5 +916,60 @@ mod tests {
             encode_p2sh(NetworkPrefix::Testnet, &prop),
             "qT5wgrLU3mrxjSQ8FLdaxK3TYcHcHsSLizxPe4S"
         );
+    }
+
+    // ----- kept P2S addresses -----
+
+    #[test]
+    fn a_kept_p2s_address_is_the_computed_one() {
+        for len in [
+            KEPT_SCRIPT_MIN_BYTES - 1,
+            KEPT_SCRIPT_MIN_BYTES,
+            105,
+            1024,
+            KEPT_SCRIPT_MAX_BYTES,
+            KEPT_SCRIPT_MAX_BYTES + 1,
+        ] {
+            let script: Vec<u8> = (0..len).map(|i| (i * 31 + len) as u8).collect();
+            for network in [NetworkPrefix::Mainnet, NetworkPrefix::Testnet] {
+                let computed = encode_p2s_bytes(network, &script);
+                assert_eq!(encode_p2s(network, &script), computed);
+                // Now from the table, where the script is within its bounds.
+                assert_eq!(encode_p2s(network, &script), computed);
+                let kept = EncodedScripts::shared().get(network, &script).is_some();
+                assert_eq!(
+                    kept,
+                    (KEPT_SCRIPT_MIN_BYTES..=KEPT_SCRIPT_MAX_BYTES).contains(&len),
+                    "script of {len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_script_has_an_address_per_network() {
+        let encoded = EncodedScripts::new(1);
+        let script = [7u8; 64];
+        encoded.put(NetworkPrefix::Mainnet, &script, "mainnet");
+        assert_eq!(
+            encoded.get(NetworkPrefix::Mainnet, &script).as_deref(),
+            Some("mainnet")
+        );
+        assert_eq!(encoded.get(NetworkPrefix::Testnet, &script), None);
+    }
+
+    #[test]
+    fn a_script_is_encoded_again_after_another_took_its_slot() {
+        let encoded = EncodedScripts::new(1);
+        let (first, second) = ([1u8; 64], [2u8; 64]);
+        encoded.put(NetworkPrefix::Mainnet, &first, "first");
+        encoded.put(NetworkPrefix::Mainnet, &second, "second");
+        assert_eq!(encoded.get(NetworkPrefix::Mainnet, &first), None);
+        assert_eq!(
+            encoded.get(NetworkPrefix::Mainnet, &second).as_deref(),
+            Some("second")
+        );
+        // A prefix of a kept script is another script.
+        assert_eq!(encoded.get(NetworkPrefix::Mainnet, &second[..63]), None);
     }
 }

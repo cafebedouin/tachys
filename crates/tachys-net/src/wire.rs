@@ -1,10 +1,14 @@
 //! The peer protocol's bytes, for the few messages this client speaks: whole numbers as the reference node writes
 //! them, a message's frame, the handshake, and inventory, modifiers, sync info and the two NiPoPoW messages.
 //!
-//! This is the wallet's own codec. It took the place of a vendored one (`vendor/arkadianet-codec`, a full node's
+//! This is the wallet's own codec. It took the place of a vendored one (`vendor/arkadianet-codec`, another node's
 //! peer stack) of which the wallet used this much and no more. The vendored one is kept for the tests, which hold
 //! every encoder and decoder here to it, both ways, on made-up and on random bytes (`tests/wire.rs`); the names are
 //! the vendored one's, so that the two can be read side by side.
+//!
+//! What decides how a thing is written and read is the reference node's source, not the copy: where the two are
+//! known to differ the code here follows the reference and says where it read it, and the tests name the
+//! difference (findings 79 and 80).
 //!
 //! Every length here is a peer's word. Nothing is allocated on one before the bytes it promises are in hand, and
 //! nothing indexes past what was received: a read that would is `Malformed`.
@@ -65,22 +69,20 @@ impl<'a> Reader<'a> {
         id.copy_from_slice(self.get_bytes(32)?);
         Ok(id)
     }
-    /// A VLQ number of up to 64 bits. Nothing is consumed if it cannot be read.
+    /// A VLQ number, as the reference node reads one (scorex-util's `getULong`): at most ten bytes, each giving its
+    /// low seven bits, and what a tenth byte holds above the sixty-fourth bit is dropped, not refused. A tenth
+    /// byte that says another follows is refused. Nothing is consumed if it cannot be read.
     pub fn get_u64(&mut self) -> Result<u64, Malformed> {
-        let (mut result, mut shift) = (0u64, 0u32);
+        let mut result = 0u64;
         for (i, &byte) in self.data[self.pos..].iter().enumerate() {
-            // the tenth byte holds the sixty-fourth bit and nothing above it
-            if shift >= 63 && (byte & 0x7F) > 1 {
-                return Err(Malformed("a number of more than 64 bits"));
-            }
-            result |= ((byte & 0x7F) as u64) << shift;
+            // i is at most 9, so the shift is at most 63: `<<` drops what goes past the top, as the JVM's does
+            result |= ((byte & 0x7F) as u64) << (7 * i);
             if byte & 0x80 == 0 {
                 self.pos += i + 1;
                 return Ok(result);
             }
-            shift += 7;
-            if shift > 63 {
-                return Err(Malformed("a number of more than 64 bits"));
+            if i == 9 {
+                return Err(Malformed("a number of more than ten bytes"));
             }
         }
         Err(Malformed("the bytes end inside a number"))
@@ -94,8 +96,16 @@ impl<'a> Reader<'a> {
         }
         Ok(v)
     }
+    /// An unsigned 16-bit number, as the reference node reads one (`getUShort`): the low 32 bits of the VLQ number,
+    /// taken as signed, must lie in 0..=65535. What the number holds above its 32nd bit is not looked at.
     pub fn get_u16(&mut self) -> Result<u16, Malformed> {
-        Ok(self.narrowed(u16::MAX as u64, "a number too large for 16 bits")? as u16)
+        let at = self.pos;
+        let low = self.get_u64()? as u32;
+        if low > u16::MAX as u32 {
+            self.pos = at;
+            return Err(Malformed("a number too large for 16 bits"));
+        }
+        Ok(low as u16)
     }
     /// A count or a length: the reference node reads these as a signed 32-bit number and refuses a negative one,
     /// so nothing above `i32::MAX` is one.
@@ -106,6 +116,11 @@ impl<'a> Reader<'a> {
     pub fn get_i32(&mut self) -> Result<i32, Malformed> {
         let n = self.get_u64()? as u32;
         Ok(((n >> 1) as i32) ^ (-((n & 1) as i32)))
+    }
+    /// A signed 64-bit number: ZigZag over the VLQ number (`getLong`).
+    pub fn get_i64(&mut self) -> Result<i64, Malformed> {
+        let n = self.get_u64()?;
+        Ok(((n >> 1) as i64) ^ (-((n & 1) as i64)))
     }
 }
 
@@ -150,6 +165,10 @@ impl Writer {
         let zigzag = (v << 1) ^ (v >> 31);
         self.put_u64(zigzag as i64 as u64);
     }
+    /// ZigZag, then VLQ (`putLong`).
+    pub fn put_i64(&mut self, v: i64) {
+        self.put_u64(((v << 1) ^ (v >> 63)) as u64);
+    }
 }
 
 // ---- a message's frame ----
@@ -165,7 +184,9 @@ pub struct MessageFrame {
 pub const HEADER_LENGTH: usize = 9;
 /// The first four bytes of the body's Blake2b-256 hash; sent only when there is a body.
 pub const CHECKSUM_LENGTH: usize = 4;
-/// The largest body taken from a peer (the vendored codec's limit, which is the reference node's with room to spare).
+/// The largest body taken from a peer: the reference node's largest modifiers message (`ModifiersSpec`,
+/// `maxMsgSizeWithReserve`). The reference itself takes a frame of twice this (`MessageConstants.MaxMessageSize`); the
+/// wallet asks for nothing that large and takes none.
 pub const MAX_PAYLOAD_SIZE: usize = 8_194_304;
 pub const MAINNET_MAGIC: [u8; 4] = [1, 0, 2, 4];
 
@@ -407,7 +428,7 @@ fn feature_body(feature: &PeerFeature) -> (u8, Vec<u8>) {
         }
         PeerFeature::SessionId { magic, session_id } => {
             w.put_bytes(magic);
-            w.put_bytes(&session_id.to_be_bytes());
+            w.put_i64(*session_id);
             FEATURE_SESSION_ID
         }
         PeerFeature::RestApiUrl { url } => {
@@ -452,65 +473,83 @@ fn has_url_scheme(s: &str) -> bool {
     }
 }
 
-/// A feature as its id says to read it. One that does not read so is kept as `Unknown`, never refused: a peer's
-/// handshake is not thrown away for one field of it. (The mode's fields, as the vendored codec has them, fall back
-/// one by one: a mode cut short reads as a node that keeps every block.)
+/// A feature as the reference node reads it (each feature's `parse`, v6.0.10): from the front of its bytes, and what
+/// follows the last field is not looked at, so a later node may add fields (`ModePeerFeature.scala` says so of the
+/// mode). One the reference would fail to read, it drops; here it is kept as `Unknown`, never refused: a peer's
+/// handshake is not thrown away for one field of it.
 fn feature_read(feature_id: u8, data: &[u8]) -> PeerFeature {
     let unknown = || PeerFeature::Unknown {
         feature_id,
         data: data.to_vec(),
     };
-    match feature_id {
-        FEATURE_LOCAL_ADDRESS => {
-            if data.len() < 5 {
-                return unknown();
-            }
-            PeerFeature::LocalAddress {
-                addr: [data[0], data[1], data[2], data[3]],
-                port: Reader::new(&data[4..]).get_u32_exact().unwrap_or(0),
-            }
-        }
-        FEATURE_SESSION_ID => {
-            if data.len() < 12 {
-                return unknown();
-            }
-            let mut id = [0u8; 8];
-            id.copy_from_slice(&data[4..12]);
-            PeerFeature::SessionId {
-                magic: [data[0], data[1], data[2], data[3]],
-                session_id: i64::from_be_bytes(id),
-            }
-        }
-        FEATURE_REST_API_URL => {
-            let Some((&len, rest)) = data.split_first() else {
-                return unknown();
-            };
-            match rest.get(..len as usize).map(std::str::from_utf8) {
-                Some(Ok(url)) if !url.is_empty() && has_url_scheme(url) => {
-                    PeerFeature::RestApiUrl {
-                        url: url.to_string(),
-                    }
+    let read = || -> Result<PeerFeature, Malformed> {
+        let mut r = Reader::new(data);
+        Ok(match feature_id {
+            // four bytes and a port; a port over 65535 is no port (`InetSocketAddress`)
+            FEATURE_LOCAL_ADDRESS => {
+                let addr = r.get_bytes(4)?;
+                PeerFeature::LocalAddress {
+                    addr: [addr[0], addr[1], addr[2], addr[3]],
+                    port: port_read(&mut r)?,
                 }
-                _ => unknown(),
             }
-        }
-        FEATURE_MODE => {
-            let mut r = Reader::new(data);
-            let state_type = r.get_u8().unwrap_or(0);
-            let verify_tx = r.get_u8().is_ok_and(|b| b > 0);
-            let nipopow = match r.get_u8() {
-                Ok(1) => r.get_i32().ok(),
-                _ => None,
-            };
-            PeerFeature::Mode {
-                state_type,
-                verify_tx,
-                nipopow,
-                blocks_to_keep: r.get_i32().unwrap_or(-1),
+            // the network's four bytes, then the id as the reference writes a `Long`: ZigZag, then VLQ
+            FEATURE_SESSION_ID => {
+                let magic = r.get_bytes(4)?;
+                PeerFeature::SessionId {
+                    magic: [magic[0], magic[1], magic[2], magic[3]],
+                    session_id: r.get_i64()?,
+                }
             }
-        }
-        _ => unknown(),
+            // a length and that many bytes of text. The reference takes what its own URL reader takes; the wallet
+            // keeps only what it could ask (`scheme://…`), and whoever uses the address checks it again
+            FEATURE_REST_API_URL => {
+                let len = r.get_u8()? as usize;
+                match std::str::from_utf8(r.get_bytes(len)?) {
+                    Ok(url) if !url.is_empty() && has_url_scheme(url) => PeerFeature::RestApiUrl {
+                        url: url.to_string(),
+                    },
+                    _ => return Err(Malformed("a REST address that is not one")),
+                }
+            }
+            // under 512 bytes; a state the reference knows (0, all of it, or 1, its digest: `StateType.fromCode` fails
+            // on any other); a byte that is above nought as a signed byte says transactions are verified; any byte
+            // but nought says a NiPoPoW number follows (`getOption`)
+            FEATURE_MODE => {
+                if data.len() >= MAX_MODE_SIZE {
+                    return Err(Malformed("a mode of 512 bytes or more"));
+                }
+                let state_type = r.get_u8()?;
+                if state_type > 1 {
+                    return Err(Malformed("a state type that is not known"));
+                }
+                let verify_tx = (r.get_u8()? as i8) > 0;
+                let nipopow = if r.get_u8()? != 0 {
+                    Some(r.get_i32()?)
+                } else {
+                    None
+                };
+                PeerFeature::Mode {
+                    state_type,
+                    verify_tx,
+                    nipopow,
+                    blocks_to_keep: r.get_i32()?,
+                }
+            }
+            _ => return Err(Malformed("a feature that is not known")),
+        })
+    };
+    read().unwrap_or_else(|_| unknown())
+}
+
+/// A port as the reference node reads one: a count (`getUInt().toIntExact`) that `InetSocketAddress` then holds to
+/// 0..=65535.
+fn port_read(r: &mut Reader) -> Result<u32, Malformed> {
+    let port = r.get_u32_exact()?;
+    if port > u16::MAX as u32 {
+        return Err(Malformed("a port over 65535"));
     }
+    Ok(port)
 }
 
 fn peer_spec_to(spec: &PeerSpec, w: &mut Writer) {
@@ -557,11 +596,22 @@ fn peer_spec_from(r: &mut Reader) -> Result<PeerSpec, Malformed> {
     };
     let name_len = r.get_u8()? as usize;
     let node_name = String::from_utf8_lossy(r.get_bytes(name_len)?).to_string();
-    let declared_address = if r.get_u8()? == 1 {
-        let addr_len = (r.get_u8()? as usize).saturating_sub(4);
+    // any byte but nought says an address follows (`getOption`). Its length counts four more than the address has, and
+    // the reference reads `length - 4` bytes and makes an address of them and a port: it fails, and with it the
+    // handshake, on a length under four, on an address that is not four bytes or sixteen (`InetAddress.getByAddress`)
+    // and on a port over 65535 (`PeerSpec.scala`)
+    let declared_address = if r.get_u8()? != 0 {
+        let addr_len = (r.get_u8()? as usize)
+            .checked_sub(4)
+            .ok_or(Malformed("a declared address of less than no bytes"))?;
+        if addr_len != 4 && addr_len != 16 {
+            return Err(Malformed(
+                "a declared address that is not four bytes or sixteen",
+            ));
+        }
         Some(DeclaredAddress {
             addr: r.get_bytes(addr_len)?.to_vec(),
-            port: r.get_u32_exact()?,
+            port: port_read(r)?,
         })
     } else {
         None
@@ -620,11 +670,15 @@ pub const CODE_GET_NIPOPOW_PROOF: u8 = 90;
 pub const CODE_NIPOPOW_PROOF: u8 = 91;
 
 const MAX_INV_OBJECTS: usize = 400;
-/// Four times the reference node's largest modifiers message: what is taken from a peer, and the most that is sent.
+/// The reference node's ceiling for a modifiers message (`ModifiersSpec.maxMsgSizeWithReserve`, four times its
+/// `maxMessageSize`): what is taken from a peer, and the most that is sent.
 const MAX_MODIFIERS_BYTES: usize = 2_048_576 * 4;
 const MAX_SYNC_V1_IDS: usize = 1000;
 const MAX_SYNC_V2_HEADERS: usize = 50;
-const MAX_HEADER_SIZE: usize = 1000;
+/// A header is under this many bytes (`ErgoSyncInfoSerializer.MaxHeaderSize`; one is some 220).
+pub const MAX_HEADER_SIZE: usize = 1000;
+/// A mode feature is under this many bytes (`ModeFeatureSerializer.MaxSize`).
+const MAX_MODE_SIZE: usize = 512;
 
 /// Ids of one kind of thing (headers are 101): what a peer has (`Inv`) or what is asked of it (`RequestModifier`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -704,17 +758,17 @@ pub fn serialize_modifiers(data: &ModifiersData) -> Result<Vec<u8>, Malformed> {
 pub fn deserialize_modifiers(payload: &[u8]) -> Result<ModifiersData, Malformed> {
     let mut r = Reader::new(payload);
     let type_id = r.get_u8()?;
+    // none at all is read, as none: the reference node writes that for a modifier too large for any message, and
+    // reads it so (`ModifiersSpec.scala`: "the requester treats it as non-delivery rather than as a malformed message")
     let count = r.get_u32_exact()? as usize;
-    if count == 0 {
-        return Err(Malformed("a modifiers message of nothing"));
-    }
     let mut size = 5usize;
     // room is made for what the bytes in hand could hold (an id and a length each at the least), not for the count given
     let mut modifiers = Vec::with_capacity(count.min(r.remaining() / 33));
     for _ in 0..count {
         let id = r.get_id()?;
         let len = r.get_u32_exact()? as usize;
-        size += 32 + 4 + len;
+        // as the reference counts on reading: the id and the bytes, not the four of the length
+        size += 32 + len;
         if size > MAX_MODIFIERS_BYTES {
             return Err(Malformed("a modifiers message larger than any"));
         }
@@ -751,7 +805,8 @@ pub fn serialize_sync_info(info: &SyncInfo) -> Result<Vec<u8>, Malformed> {
             w.put_u8(0xFF);
             w.put_u8(headers.len() as u8);
             for header in headers {
-                if header.len() > MAX_HEADER_SIZE {
+                // the reference node takes a header of under 1000 bytes (`ErgoSyncInfoSerializer`), not of 1000
+                if header.len() >= MAX_HEADER_SIZE {
                     return Err(Malformed("sync info with a header larger than any"));
                 }
                 w.put_u16(header.len() as u16);
@@ -775,7 +830,9 @@ pub fn deserialize_sync_info(payload: &[u8]) -> Result<SyncInfo, Malformed> {
         }
         return Ok(SyncInfo::V1 { header_ids });
     }
-    if r.remaining() == 0 {
+    // no ids: the newer form if more than one byte follows, and otherwise the older form with none, whatever the one
+    // byte is (`ErgoSyncInfoSerializer.parse`: `length == 0 && r.remaining > 1`)
+    if r.remaining() <= 1 {
         return Ok(SyncInfo::V1 {
             header_ids: Vec::new(),
         });
@@ -790,7 +847,7 @@ pub fn deserialize_sync_info(payload: &[u8]) -> Result<SyncInfo, Malformed> {
     let mut headers = Vec::with_capacity(count);
     for _ in 0..count {
         let len = r.get_u16()? as usize;
-        if len > MAX_HEADER_SIZE {
+        if len >= MAX_HEADER_SIZE {
             return Err(Malformed("sync info with a header larger than any"));
         }
         headers.push(r.get_bytes(len)?.to_vec());

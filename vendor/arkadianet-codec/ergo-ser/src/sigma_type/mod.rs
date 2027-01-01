@@ -7,16 +7,23 @@
 //!   (`V6_EMBEDDABLE_TREE_VERSION`, `embeddable_gate_version`,
 //!   `prim_from_code`).
 //! * `write.rs` — [`write_type`] and its per-constructor helpers.
+//! * `shared.rs` — [`TypeRef`] and [`TypeList`], the shared parts of
+//!   compound types.
 //! * `read.rs` — [`read_type`] / [`decode_type`] and the depth-tracked
 //!   recursive decoders.
 
 use ergo_primitives::reader::{ReadError, VlqReader};
 
 mod read;
+mod shared;
 mod write;
+
+pub(crate) use shared::{rewrite_type, TypeExtent, TypeRewrite};
+pub use shared::{TypeList, TypeRef, MAX_CONSTRUCTED_TYPE_DEPTH, MAX_TYPE_SIZE};
 
 pub use read::{decode_type, read_type};
 pub use write::write_type;
+pub(crate) use write::write_type_versioned;
 
 // Type code constants matching sigmastate-interpreter's TypeSerializer.
 //
@@ -54,26 +61,17 @@ const SHEADER_CODE: u8 = 104;
 const SPREHEADER_CODE: u8 = 105;
 const SGLOBAL_CODE: u8 = 106;
 
-/// Maximum nesting depth for `read_type` recursion — a stack-overflow guard,
-/// NOT a faithful consensus boundary. Scala applies NO type-descriptor depth
-/// limit: `TypeSerializer.deserialize` threads a `depth` parameter but never
-/// checks it, and the `CoreByteReader.level` / `SigmaConstants.MaxTreeDepth`
-/// (=110) mechanism is incremented only by the value/expression serializers
-/// (`ValueSerializer`, `DataSerializer`, `SigmaBoolean`), never by
-/// `TypeSerializer`. The only real Scala bound on type-descriptor nesting is
-/// the reader position limit = `SigmaConstants.MaxPropositionBytes` (4096),
-/// since each `Coll`/`Option` level costs one type byte.
-///
-/// We deliberately keep a *conservative* recursion bound rather than the true
-/// 4096 ceiling: `read_type` is recursive descent, and ~4096-deep recursion
-/// overflows the native stack (a worse failure than the reject-valid it would
-/// cure). So a type descriptor nested 101..4096 deep — which Scala accepts —
-/// is rejected here. That divergence is theoretical (no consensus-reachable
-/// mainnet box nests type descriptors anywhere near this deep) and strictly
-/// safer than crashing. Full parity needs an iterative (heap-stack) `read_type`
-/// that can absorb a 4 KB-deep chain without native recursion; that rewrite is
-/// tracked as a follow-up, not attempted here.
-const MAX_TYPE_DEPTH: usize = 100;
+/// Scala 6.0.7 TypeSerializer's independent recursion bound. Depth starts at
+/// zero and only recursive deserialize calls increment it; compact embedded
+/// constructors do not consume additional depth.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/TypeSerializer.scala#L131-L243>
+// SigmaConstants.MaxTypeDepth is SizeConstant(value = 8, id = 16).
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/data/SigmaConstants.scala#L81-L83
+const MAX_TYPE_DEPTH: usize = 8;
+
+// The JVM type writer has no MaxTypeDepth check. Retain the existing independent
+// native-stack safety backstop for caller-created types, not the read limit.
+const MAX_TYPE_WRITE_DEPTH: usize = 16_384;
 
 /// Sigma type descriptors used by the Ergo protocol for serializing
 /// typed values.
@@ -87,7 +85,9 @@ const MAX_TYPE_DEPTH: usize = 100;
 /// exist so the primitive-code range (`MaxPrimTypeCode = 11`) yields clean
 /// constructor multipliers. The reader rejects codes 10/11 and the writer
 /// refuses to emit the reserved variants below.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Compound types share their parts, so a clone costs a reference count.
+#[derive(Clone, PartialEq, Eq)]
 pub enum SigmaType {
     /// Embeddable code 1 — boolean.
     SBoolean,
@@ -136,26 +136,50 @@ pub enum SigmaType {
     /// Global / `CONTEXT.Global` object type, type code `106`.
     SGlobal,
     /// Homogeneous collection.
-    SColl(Box<SigmaType>),
+    SColl(TypeRef),
     /// Optional value (the type-level `Option`).
-    SOption(Box<SigmaType>),
+    SOption(TypeRef),
     /// Heterogeneous tuple of two or more elements.
-    STuple(Vec<SigmaType>),
+    STuple(TypeList),
+    /// Scala `NoType`: the type of an `Apply` whose callee is neither a
+    /// function nor a collection. It has no type code, so it is only ever
+    /// inferred, never read or written. Every cast-checking parent and rule
+    /// 1001 reject it, as Scala does.
+    NoType,
     /// Function type: a list of domain types and a single range type.
     SFunc {
         /// Domain (parameter) types in declaration order.
-        t_dom: Vec<SigmaType>,
+        t_dom: TypeList,
         /// Range (return) type.
-        t_range: Box<SigmaType>,
+        t_range: TypeRef,
         /// Type-variable parameters of a generic function type. Scala
         /// `TypeSerializer` writes `nTpeParams(u8)` + that many
         /// `STypeVar` idents after the range type — always present on
         /// the wire (usually 0).
-        tpe_params: Vec<SigmaType>,
+        tpe_params: TypeList,
     },
 }
 
 impl SigmaType {
+    /// Is this one of Scala's `SNumericType`s?
+    ///
+    /// Exactly the six types that extend `SNumericType` in
+    /// `SType.scala:412-547`: `SByte`, `SShort`, `SInt`, `SLong`, `SBigInt` and
+    /// `SUnsignedBigInt`. Numeric-ness is version-independent — whether
+    /// `SUnsignedBigInt` may appear at all is decided separately, by the
+    /// embeddable type-code gate.
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            SigmaType::SByte
+                | SigmaType::SShort
+                | SigmaType::SInt
+                | SigmaType::SLong
+                | SigmaType::SBigInt
+                | SigmaType::SUnsignedBigInt
+        )
+    }
+
     /// Returns the primitive type code if this type is embeddable (1..=11), or None.
     fn embeddable_code(&self) -> Option<u8> {
         match self {
@@ -180,25 +204,21 @@ impl SigmaType {
 /// `embeddableV5` (codes 1..=8). Matches `isV3OrLaterErgoTreeVersion`.
 const V6_EMBEDDABLE_TREE_VERSION: u8 = 3;
 
-/// The version used to gate embeddable type codes.
+/// The version used to select embeddable type-table membership.
 ///
-/// Scala's `TypeSerializer.getEmbeddableType` selects `embeddableV5` vs
-/// `embeddableV6` by `VersionContext.current.isV6Activated` — the ACTIVATED
-/// version (`VersionContext.scala:33`, `activatedVersion >= V6SoftForkVersion`),
-/// NOT the tree header. On the consensus path this crate uses the body's header
-/// version as the gate (the activated version is not threaded through the
-/// byte-level reader): a headerless register/context-var value falls back to the
-/// v6 set, and a v0/v1/v2-header tree body gates on that header version.
-///
-/// The ergo-compiler self-check needs the true activated axis: it emits a
-/// header-v0 tree whose body may carry a V6 type code that a `tree_version >= 3`
-/// (V6-activated) compile legitimately produces and Scala re-parses. It sets
-/// [`VlqReader::set_embeddable_activated_version`]; when present, that override
-/// takes precedence here, mirroring Scala's activated-version gate exactly.
-/// `None` (every consensus caller) keeps the header-version fallback — byte-inert.
+/// Scala's `TypeSerializer.embeddableIdToType` selects V5/V6 by ErgoTree version;
+/// its validation-rule identity uses activation separately. Outside a tree the
+/// reference's context gives both the same version (a transaction is read under
+/// `withVersions(v, v)`), so a reader that carries only the activated version
+/// is judged by that one; one that carries neither gets the V6 table. The
+/// low-level override supports explicitly scoped typed-expression callers; it is
+/// not a whole-tree acceptance guarantee.
+/// The public activated ErgoTree helper clears it while parsing the header.
 fn embeddable_gate_version(r: &VlqReader) -> u8 {
     r.embeddable_activated_version()
-        .unwrap_or_else(|| r.ergo_tree_version().unwrap_or(V6_EMBEDDABLE_TREE_VERSION))
+        .or(r.ergo_tree_version())
+        .or(r.activated_script_version())
+        .unwrap_or(V6_EMBEDDABLE_TREE_VERSION)
 }
 
 fn prim_from_code(code: u8, gate_version: u8) -> Result<SigmaType, ReadError> {
@@ -217,17 +237,17 @@ fn prim_from_code(code: u8, gate_version: u8) -> Result<SigmaType, ReadError> {
         // `deserializeErgoTree` catches → `UnparsedErgoTree` under has_size, and
         // hard-rejects sizeless. The node previously accepted code 9 at any
         // version and then hard-rejected on the bigint value read — a reject-valid.
-        9 if gate_version >= V6_EMBEDDABLE_TREE_VERSION => Ok(SigmaType::SUnsignedBigInt),
-        9 => Err(ReadError::InvalidData(format!(
+        9 if (gate_version as i8) >= V6_EMBEDDABLE_TREE_VERSION as i8 => Ok(SigmaType::SUnsignedBigInt),
+        9 => Err(ReadError::SigmaValidation { rule_id: 1007, args: vec![code], message: format!(
             "embeddable type SUnsignedBigInt (code 9) requires ErgoTree version >= {V6_EMBEDDABLE_TREE_VERSION}, got tree version {gate_version}"
-        ))),
+        ) }),
         // Codes 10 and 11 are NOT in the Scala embeddable set (`embeddableV5`
         // length 9 → codes 1..=8; `embeddableV6` length 10 → codes 1..=9).
         // Scala's `getEmbeddableType` indexes those arrays and throws on an
         // out-of-range code; accepting them as SReserved10/11 was accept-invalid.
-        _ => Err(ReadError::InvalidData(format!(
+        _ => Err(ReadError::SigmaValidation { rule_id: 1007, args: vec![code], message: format!(
             "invalid embeddable type code: {code}"
-        ))),
+        ) }),
     }
 }
 
@@ -270,13 +290,8 @@ mod tests {
         assert_eq!(embeddable_gate_version(&r), 1);
     }
 
-    /// F1: the activated-version OVERRIDE
-    /// ([`VlqReader::set_embeddable_activated_version`]) takes precedence over the
-    /// header version for embeddable-code gating — mirroring Scala
-    /// `getEmbeddableType` gating on `VersionContext.isV6Activated` (the ACTIVATED
-    /// version), NOT the tree header. A header-v0 reader with an activated
-    /// override of 3 admits code 9; the default (`None`) keeps header-version
-    /// gating (byte-inert for consensus callers).
+    /// A low-level explicit type-table override takes precedence. Whole-tree
+    /// activated parsing must clear it to preserve header-based membership.
     #[test]
     fn embeddable_activated_version_override_wins_over_header() {
         let mut r = VlqReader::new(&[]);

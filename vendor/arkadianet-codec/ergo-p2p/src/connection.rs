@@ -7,9 +7,11 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::BufMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -18,6 +20,15 @@ use crate::framing::{self, FrameError, FrameHeader, MessageFrame, HEADER_LENGTH}
 
 /// Maximum payload size we'll accept from a peer (8MB — Modifier with ADProof reserve).
 pub const MAX_PAYLOAD_SIZE: usize = 8_194_304;
+
+/// Largest `UtxoSnapshotChunk` payload accepted while this node downloads a
+/// snapshot (see [`ReadBudget::accept_large_chunks`]).
+///
+/// A chunk is the state tree below one of the manifest's lowest nodes, however
+/// large that is. With boxes of the maximal 4 KiB a balanced subtree 11 levels
+/// high serializes to about 8.8 MB, and one level more doubles it. This
+/// covers 12 levels.
+pub const MAX_CHUNK_PAYLOAD_SIZE: usize = 18 * 1024 * 1024;
 
 /// Read buffer size for TCP — also the ceiling on how far a socket read
 /// may run past the framing header a reader asked for. See
@@ -67,7 +78,7 @@ pub const PER_READER_MAX: usize = framing::wire_len(MAX_PAYLOAD_SIZE) + READ_BUF
 /// back. All P2P reading stops, permanently.
 ///
 /// The slot pool removes the cycle by bounding the readers that may
-/// hold-and-wait to [`Self::slots`] = budget / [`PER_READER_MAX`], so
+/// hold-and-wait to `Self::slots` = budget / [`PER_READER_MAX`], so
 /// their combined worst case still fits the budget and they can always
 /// finish. The rules that make that argument sound:
 ///
@@ -83,7 +94,9 @@ pub const PER_READER_MAX: usize = framing::wire_len(MAX_PAYLOAD_SIZE) + READ_BUF
 ///    stuck mid-frame is cut loose by [`BODY_IDLE_TIMEOUT`]. So a
 ///    slot-holder's wait is always finite even when non-slot holders
 ///    have transiently taken more than the arithmetic reserves for them.
-/// 4. **One slot per remote address.** A single address cannot hold two
+///    A snapshot chunk above [`MAX_PAYLOAD_SIZE`] takes as many slots, all at
+///    once, as cover it, so the arithmetic holds for it as well.
+/// 4. **One slot holder per remote address.** A single address cannot hold two
 ///    slots at once, so occupying the pool costs an attacker one
 ///    distinct address per slot — across at least ⌈slots/3⌉ different
 ///    /16s, given the per-subnet connection limit. An honest peer
@@ -98,6 +111,10 @@ pub struct ReadBudget {
     ip_slots: Arc<Mutex<HashSet<IpAddr>>>,
     ip_notify: Arc<Notify>,
     capacity: usize,
+    /// Slots the pool was built with.
+    slot_count: usize,
+    /// Whether snapshot chunks above [`MAX_PAYLOAD_SIZE`] are accepted.
+    large_chunks: Arc<AtomicBool>,
     /// Whether the one-slot-per-address cap applies. Always true in
     /// production; tests that need many concurrent slot-holders turn it
     /// off, since every loopback connection shares one address.
@@ -142,8 +159,23 @@ impl ReadBudget {
             ip_slots: Arc::new(Mutex::new(HashSet::new())),
             ip_notify: Arc::new(Notify::new()),
             capacity: budget_bytes,
+            slot_count: slots,
+            large_chunks: Arc::new(AtomicBool::new(false)),
             per_address_cap,
         }
+    }
+
+    /// Accept or refuse snapshot chunks above [`MAX_PAYLOAD_SIZE`], up to
+    /// [`MAX_CHUNK_PAYLOAD_SIZE`]. Only a node that is downloading a snapshot
+    /// has a use for them, so they are refused by default. Applies to every
+    /// connection that shares this budget.
+    pub fn accept_large_chunks(&self, accept: bool) {
+        self.large_chunks.store(accept, Ordering::Relaxed);
+    }
+
+    /// Whether large snapshot chunks are accepted now.
+    pub fn accepts_large_chunks(&self) -> bool {
+        self.large_chunks.load(Ordering::Relaxed)
     }
 
     /// The byte semaphore, for callers that settle their own permits.
@@ -164,6 +196,7 @@ impl ReadBudget {
     /// Claim `ip`'s single slot entitlement, waiting — holding nothing —
     /// until any earlier large frame from the same address finishes.
     async fn claim_ip(&self, ip: IpAddr) -> IpClaim {
+        let ip = crate::peer::canonical_ip(ip);
         loop {
             // Register for the wakeup BEFORE looking, or a release
             // between the check and the wait would be missed.
@@ -188,7 +221,7 @@ impl ReadBudget {
 }
 
 /// One address's claim on the slot pool, released on drop — including
-/// when the reader is cancelled mid-frame.
+/// when its connection discards the frame or closes.
 struct IpClaim {
     ip: IpAddr,
     ip_slots: Arc<Mutex<HashSet<IpAddr>>>,
@@ -205,17 +238,25 @@ impl Drop for IpClaim {
     }
 }
 
+/// Admission belongs to the buffered frame, rather than to an individual
+/// read future. `select!` may cancel and resume that future while the
+/// connection still owns the bytes and must keep their permits and slot.
+#[derive(Default)]
+struct FrameAdmission {
+    budget: Option<Arc<Semaphore>>,
+    bytes: Option<OwnedSemaphorePermit>,
+    slot: Option<OwnedSemaphorePermit>,
+    claim: Option<IpClaim>,
+    waiting_since: Option<tokio::time::Instant>,
+}
+
 /// A framed P2P connection over TCP.
 pub struct Connection {
     stream: TcpStream,
     magic: [u8; 4],
+    /// Bytes read and not yet consumed. Has no allocation while the peer is
+    /// quiet between frames.
     read_buf: Vec<u8>,
-    /// Landing area for one socket read, reused for the life of the
-    /// connection. Owned rather than a local so it is neither zeroed per
-    /// read nor held inside the read future across an await; a cancelled
-    /// read leaves it untouched because nothing is committed to
-    /// `read_buf` until the read returns.
-    scratch: Box<[u8]>,
     body_idle_timeout: Duration,
     first_body_timeout: Duration,
     /// Absolute deadline for the frame being received, kept ACROSS reads.
@@ -233,6 +274,9 @@ pub struct Connection {
     /// per-address slot cap. `None` only if the socket was already gone,
     /// in which case the next read fails anyway.
     peer_ip: Option<IpAddr>,
+    admission: FrameAdmission,
+    /// Counts bytes as they arrive, those of an unfinished frame included.
+    received: Option<Arc<AtomicU64>>,
 }
 
 /// Failures produced by [`Connection::read_message`] /
@@ -248,8 +292,8 @@ pub enum ConnectionError {
     /// Peer closed the TCP stream cleanly (read returned 0 bytes).
     #[error("connection closed by peer")]
     Closed,
-    /// Frame's declared payload length exceeded `MAX_PAYLOAD_SIZE`.
-    #[error("payload too large: {0} bytes (max {MAX_PAYLOAD_SIZE})")]
+    /// Frame's declared payload length exceeded the limit for its code.
+    #[error("payload too large: {0} bytes (max {MAX_PAYLOAD_SIZE}, or {MAX_CHUNK_PAYLOAD_SIZE} for a snapshot chunk during a snapshot download)")]
     PayloadTooLarge(usize),
     /// Peer started a frame and then stopped sending: no further byte of
     /// it arrived before the deadline that applied.
@@ -273,7 +317,7 @@ pub enum ConnectionError {
 impl Connection {
     /// Wrap a TcpStream for P2P communication.
     pub fn new(stream: TcpStream, magic: [u8; 4]) -> Self {
-        Self::with_buf(stream, magic, Vec::with_capacity(READ_BUF_SIZE))
+        Self::with_buf(stream, magic, Vec::new())
     }
 
     /// Wrap a TcpStream with pre-existing buffered data.
@@ -289,12 +333,20 @@ impl Connection {
             stream,
             magic,
             read_buf,
-            scratch: vec![0u8; READ_BUF_SIZE].into_boxed_slice(),
             body_idle_timeout: BODY_IDLE_TIMEOUT,
             first_body_timeout: FIRST_BODY_TIMEOUT,
             frame_deadline: None,
             peer_ip,
+            admission: FrameAdmission::default(),
+            received: None,
         }
+    }
+
+    /// Count the bytes read from the socket in `counter`, starting with those
+    /// already buffered.
+    pub fn count_received(&mut self, counter: Arc<AtomicU64>) {
+        counter.fetch_add(self.read_buf.len() as u64, Ordering::Relaxed);
+        self.received = Some(counter);
     }
 
     /// Override the no-progress deadline for frame bodies. Production
@@ -351,7 +403,14 @@ impl Connection {
                 Ok(Some(header)) => {
                     // Reject an oversized declaration before the body is
                     // admitted, allocated, or read.
-                    if header.payload_len > MAX_PAYLOAD_SIZE {
+                    // Whether a large snapshot chunk is welcome now is
+                    // decided in the body phase, which has the budget.
+                    let max = if header.code == crate::message::CODE_UTXO_CHUNK {
+                        MAX_CHUNK_PAYLOAD_SIZE
+                    } else {
+                        MAX_PAYLOAD_SIZE
+                    };
+                    if header.payload_len > max {
                         self.read_buf.clear();
                         return Err(ConnectionError::PayloadTooLarge(header.payload_len));
                     }
@@ -375,8 +434,7 @@ impl Connection {
                 }
                 Err(e) => {
                     // Protocol error — clear buffer and return error
-                    self.read_buf.clear();
-                    self.frame_deadline = None;
+                    self.discard_frame();
                     return Err(ConnectionError::Frame(e));
                 }
             }
@@ -422,9 +480,8 @@ impl Connection {
     /// The buffer grows the same way the budget is charged: never past
     /// what the frame needs, and never more than about twice what has
     /// been admitted, so a bare header cannot make the node reserve 8 MB.
-    /// On completion the buffer is released back to [`READ_BUF_SIZE`]
-    /// instead of keeping a maximal frame's allocation for the life of
-    /// the connection.
+    /// On completion the buffer is released, or cut back to
+    /// [`READ_BUF_SIZE`] when it holds the start of the next frame.
     pub async fn read_frame_body_metered(
         &mut self,
         budget: &ReadBudget,
@@ -441,6 +498,15 @@ impl Connection {
         // admission decision, and the body loop never re-parses.
         let header = self.read_frame_header().await?;
         let want = framing::wire_len(header.payload_len);
+        // Checked before the frame is admitted only, so that a chunk already
+        // on its way is not cut off when the download ends.
+        if header.payload_len > MAX_PAYLOAD_SIZE
+            && self.admission.slot.is_none()
+            && !budget.is_some_and(ReadBudget::accepts_large_chunks)
+        {
+            self.discard_frame();
+            return Err(ConnectionError::PayloadTooLarge(header.payload_len));
+        }
 
         // Rules 1, 2 and 4 of `ReadBudget`: a frame that cannot be
         // finished in a single read will have to top its charge up
@@ -452,38 +518,60 @@ impl Connection {
         // The waits are strictly ordered — address claim, then slot, then
         // bytes — and nothing ever waits in the other direction, so the
         // three cannot form a cycle.
-        let mut _claim = None;
-        let _slot = match budget {
-            Some(budget) if want.saturating_sub(self.read_buf.len()) > READ_BUF_SIZE => {
-                // Admission can block, and on a resumed read the frame's
-                // deadline is already ticking; that wait is ours, not the
-                // peer's, so it is credited back below.
-                let waiting_since = tokio::time::Instant::now();
-                if budget.per_address_cap {
+        if let Some(budget) = budget {
+            if let Some(previous) = &self.admission.budget {
+                if !Arc::ptr_eq(previous, &budget.bytes) {
+                    self.discard_frame();
+                    return Err(ConnectionError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a buffered frame cannot change its read budget",
+                    )));
+                }
+            } else {
+                self.admission.budget = Some(budget.bytes.clone());
+            }
+            if want > READ_BUF_SIZE && self.admission.slot.is_none() {
+                self.begin_internal_wait();
+                if budget.per_address_cap && self.admission.claim.is_none() {
                     if let Some(ip) = self.peer_ip {
-                        _claim = Some(budget.claim_ip(ip).await);
+                        self.admission.claim = Some(budget.claim_ip(ip).await);
                     }
                 }
-                let slot = Arc::clone(&budget.slots)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ConnectionError::BudgetClosed)?;
-                self.credit_internal_wait(waiting_since.elapsed());
-                Some(slot)
+                let slots = (want + READ_BUF_SIZE)
+                    .div_ceil(PER_READER_MAX)
+                    .min(budget.slot_count)
+                    .max(1) as u32;
+                let slot = match Arc::clone(&budget.slots).acquire_many_owned(slots).await {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        self.discard_frame();
+                        return Err(ConnectionError::BudgetClosed);
+                    }
+                };
+                self.admission.slot = Some(slot);
+                self.finish_internal_wait();
             }
-            _ => None,
-        };
+        } else if self.admission.budget.is_some() {
+            self.discard_frame();
+            return Err(ConnectionError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a buffered metered frame must resume with its read budget",
+            )));
+        }
 
-        let mut held: Option<OwnedSemaphorePermit> = None;
         loop {
             match framing::deserialize_frame(&self.magic, &self.read_buf) {
                 Ok(Some((frame, consumed))) => {
                     self.read_buf.drain(..consumed);
-                    if self.read_buf.len() <= READ_BUF_SIZE {
+                    if self.read_buf.is_empty() {
+                        self.read_buf = Vec::new();
+                    } else if self.read_buf.len() <= READ_BUF_SIZE {
                         self.read_buf.shrink_to(READ_BUF_SIZE);
                     }
                     // This frame is done; the next one arms its own.
                     self.frame_deadline = None;
+                    let held = self.admission.bytes.take();
+                    self.admission = FrameAdmission::default();
                     return Ok((frame, held));
                 }
                 Ok(None) => {
@@ -504,21 +592,26 @@ impl Connection {
                     // acquiring more while it holds permits.
                     if let Some(budget) = budget {
                         let owed = got + chunk;
-                        let paid = held.as_ref().map_or(0, |p| p.num_permits());
+                        let paid = self.admission.bytes.as_ref().map_or(0, |p| p.num_permits());
                         if owed > paid {
                             // The shortfall never exceeds one chunk plus
                             // the header-phase overshoot, so the cast
                             // cannot truncate.
-                            let waiting_since = tokio::time::Instant::now();
-                            let permit = Arc::clone(&budget.bytes)
+                            self.begin_internal_wait();
+                            let permit = match Arc::clone(&budget.bytes)
                                 .acquire_many_owned((owed - paid) as u32)
                                 .await
-                                .map_err(|_| ConnectionError::BudgetClosed)?;
-                            // Budget backpressure is ours, not the peer's.
-                            self.credit_internal_wait(waiting_since.elapsed());
-                            match &mut held {
+                            {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    self.discard_frame();
+                                    return Err(ConnectionError::BudgetClosed);
+                                }
+                            };
+                            self.finish_internal_wait();
+                            match &mut self.admission.bytes {
                                 Some(existing) => existing.merge(permit),
-                                None => held = Some(permit),
+                                None => self.admission.bytes = Some(permit),
                             }
                         }
                     }
@@ -544,15 +637,35 @@ impl Connection {
                     } else {
                         self.first_body_timeout
                     };
-                    self.fill_before_deadline(chunk, total, got, want).await?;
+                    if let Err(error) = self.fill_before_deadline(chunk, total, got, want).await {
+                        self.discard_frame();
+                        return Err(error);
+                    }
                 }
                 Err(e) => {
                     // Protocol error — clear buffer and return error
-                    self.read_buf.clear();
-                    self.frame_deadline = None;
+                    self.discard_frame();
                     return Err(ConnectionError::Frame(e));
                 }
             }
+        }
+    }
+
+    fn discard_frame(&mut self) {
+        self.read_buf = Vec::new();
+        self.frame_deadline = None;
+        self.admission = FrameAdmission::default();
+    }
+
+    fn begin_internal_wait(&mut self) {
+        self.admission
+            .waiting_since
+            .get_or_insert_with(tokio::time::Instant::now);
+    }
+
+    fn finish_internal_wait(&mut self) {
+        if let Some(started) = self.admission.waiting_since.take() {
+            self.credit_internal_wait(started.elapsed());
         }
     }
 
@@ -603,14 +716,38 @@ impl Connection {
     }
 
     /// Append one socket read of at most `limit` bytes to the read
-    /// buffer. A read of 0 bytes is a clean peer close.
+    /// buffer. A read of 0 bytes is a clean peer close. A cancelled read
+    /// has appended nothing.
     async fn fill(&mut self, limit: usize) -> Result<(), ConnectionError> {
         let cap = limit.clamp(1, READ_BUF_SIZE);
-        let n = self.stream.read(&mut self.scratch[..cap]).await?;
+        // Between frames, space is taken once there is something to read.
+        while self.read_buf.is_empty() {
+            self.stream.readable().await?;
+            self.read_buf = Vec::with_capacity(cap);
+            match self
+                .stream
+                .try_read_buf(&mut (&mut self.read_buf).limit(cap))
+            {
+                Ok(n) => return self.count_read(n),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.read_buf = Vec::new();
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.read_buf.reserve_exact(cap);
+        let mut room = (&mut self.read_buf).limit(cap);
+        let n = self.stream.read_buf(&mut room).await?;
+        self.count_read(n)
+    }
+
+    fn count_read(&self, n: usize) -> Result<(), ConnectionError> {
         if n == 0 {
             return Err(ConnectionError::Closed);
         }
-        self.read_buf.extend_from_slice(&self.scratch[..n]);
+        if let Some(received) = &self.received {
+            received.fetch_add(n as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -645,6 +782,27 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn mapped_and_native_ipv4_share_one_reader_claim() {
+        let budget = super::ReadBudget::new(super::PER_READER_MAX);
+        let native = std::net::Ipv4Addr::new(100, 200, 1, 1);
+        let held = budget.claim_ip(native.to_ipv6_mapped().into()).await;
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            budget.claim_ip(native.into()),
+        )
+        .await
+        .is_err());
+        drop(held);
+        let released = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            budget.claim_ip(native.into()),
+        )
+        .await
+        .expect("dropping the mapped claim releases the native address");
+        drop(released);
+    }
+
     use super::*;
     use crate::framing::{serialize_frame, MAGIC_LENGTH, MAINNET_MAGIC};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -830,6 +988,10 @@ mod tests {
             "read buffer kept {} bytes of capacity after a 1 MiB frame",
             server.read_buf.capacity()
         );
+        // Waiting for the next frame takes no buffer at all.
+        let quiet = tokio::time::timeout(Duration::from_millis(50), server.read_frame_header());
+        assert!(quiet.await.is_err());
+        assert_eq!(server.read_buf.capacity(), 0);
 
         let _client = write.await.unwrap();
     }
@@ -886,6 +1048,63 @@ mod tests {
             matches!(result, Err(ConnectionError::PayloadTooLarge(n)) if n == oversized),
             "expected PayloadTooLarge({oversized}), got {result:?}"
         );
+    }
+
+    /// Snapshot chunks may be larger than other messages, but only while the
+    /// node downloads a snapshot, and they reserve the slots that cover them.
+    #[tokio::test]
+    async fn large_snapshot_chunk_is_read_only_during_a_snapshot_download() {
+        use crate::message::{CODE_MANIFEST, CODE_UTXO_CHUNK};
+        let size = MAX_PAYLOAD_SIZE + 1;
+        for (code, accept) in [
+            (CODE_UTXO_CHUNK, false),
+            (CODE_UTXO_CHUNK, true),
+            (CODE_MANIFEST, true),
+        ] {
+            let budget = ReadBudget::new(3 * PER_READER_MAX);
+            budget.accept_large_chunks(accept);
+            let (mut client, mut server) = connected_pair().await;
+            let send = tokio::spawn(async move {
+                let _ = client.send(code, vec![7; size]).await;
+            });
+            let result = server.read_frame_body_metered(&budget).await;
+            if accept && code == CODE_UTXO_CHUNK {
+                let (frame, held) = result.unwrap();
+                assert_eq!(frame.payload.len(), size);
+                assert!(held.unwrap().num_permits() >= size);
+                assert_eq!(budget.slots_available(), 3);
+            } else {
+                assert!(
+                    matches!(result, Err(ConnectionError::PayloadTooLarge(n)) if n == size),
+                    "code {code}, accept {accept}"
+                );
+            }
+            drop(server);
+            let _ = send.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn large_snapshot_chunk_holds_several_slots() {
+        let budget = ReadBudget::new(4 * PER_READER_MAX);
+        budget.accept_large_chunks(true);
+        let (mut client, mut server) = metered_pair().await;
+        client
+            .write_all(&header_bytes(
+                crate::message::CODE_UTXO_CHUNK,
+                MAX_CHUNK_PAYLOAD_SIZE as i32,
+            ))
+            .await
+            .unwrap();
+        let reader = budget.clone();
+        let task = tokio::spawn(async move {
+            let _ = server.read_frame_body_metered(&reader).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(budget.slots_available(), 1);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(budget.slots_available(), 4);
     }
 
     /// A peer that sends a header and then vanishes mid-body reports a
@@ -1056,10 +1275,61 @@ mod tests {
             PER_READER_MAX - (HEADER_LENGTH + READ_BUF_SIZE),
             "a bare header must hold the bytes it has plus one read chunk"
         );
-        // Cancelling the read released both the bytes and the slot.
+        // Cancellation leaves the buffered frame admitted. Only discarding
+        // the connection releases its bytes and reader slot.
+        assert_eq!(budget.bytes().available_permits(), available);
+        assert_eq!(budget.slots_available(), 0);
+        drop(server);
         assert_eq!(budget.bytes().available_permits(), PER_READER_MAX);
         assert_eq!(budget.slots_available(), 1);
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_body_keeps_admission_until_completion() {
+        let (mut client, mut server) = connected_pair_with_idle(Duration::from_secs(30)).await;
+        let payload = vec![0x51; 128 * 1024];
+        let wire = framing::serialize_frame(
+            &MAINNET_MAGIC,
+            &MessageFrame {
+                code: 55,
+                payload: payload.clone(),
+            },
+        );
+        client
+            .stream
+            .write_all(&wire[..wire.len() - 1])
+            .await
+            .unwrap();
+        let budget = ReadBudget::new(PER_READER_MAX);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            server.read_frame_body_metered(&budget)
+        )
+        .await
+        .is_err());
+        assert!(server.read_buf.len() > READ_BUF_SIZE);
+        let charged = PER_READER_MAX - budget.bytes().available_permits();
+        assert!(charged >= server.read_buf.len());
+        assert_eq!(budget.slots_available(), 0);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            server.read_frame_body_metered(&budget)
+        )
+        .await
+        .is_err());
+        assert_eq!(PER_READER_MAX - budget.bytes().available_permits(), charged);
+        client
+            .stream
+            .write_all(&wire[wire.len() - 1..])
+            .await
+            .unwrap();
+        let (frame, permit) = server.read_frame_body_metered(&budget).await.unwrap();
+        assert_eq!(frame.payload, payload);
+        assert_eq!(budget.slots_available(), 1);
+        assert_eq!(permit.as_ref().unwrap().num_permits(), charged);
+        drop(permit);
+        assert_eq!(budget.bytes().available_permits(), PER_READER_MAX);
     }
 
     /// The metered path returns the same frames as the plain one, with a

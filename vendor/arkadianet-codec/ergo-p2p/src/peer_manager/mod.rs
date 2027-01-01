@@ -5,13 +5,13 @@
 //! - Target 96 outbound, up to 256 inbound (decoupled — a full outbound
 //!   set never reduces inbound capacity)
 //! - 1 connection per IP
-//! - Max 3 from same /16 subnet [inherited, relaxed]
+//! - Max 3 from one IPv4 /16 or native IPv6 /48 connection group
 //!
 //! Peer selection currently sorts by most-recently-seen. Full bucketed
 //! ranking with throughput metrics and randomization is queued for a
 //! follow-up pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,12 +21,13 @@ use tracing::{debug, info, warn};
 use crate::address_book::AddressBook;
 use crate::handshake::PeerSpec;
 use crate::peer::{
-    ConnectionState, Direction, PeerId, PeerInfo, PeerRejectReason, Penalty, PenaltyOutcome,
-    DEGRADED_THRESHOLD, DELIVERY_DEGRADE_STREAK,
+    ConnectionState, Direction, PeerId, PeerInfo, PeerRejectReason, PeerScore, Penalty,
+    PenaltyOutcome, DEGRADED_THRESHOLD, DELIVERY_DEGRADE_STREAK,
 };
 
 mod known_peer;
 pub mod limits;
+mod operator;
 mod persistence;
 pub mod routability;
 
@@ -47,22 +48,24 @@ use known_peer::{backoff_for, known_peer_keep_priority};
 
 // ---- PeerManager ----
 
-/// Hard cap on the ban list, in memory and mirrored to the persisted BANS
-/// table. Without it, an adversary holding an IPv6 /64 can mint unlimited
-/// source addresses and each handshake-reject (1-year "permanent" ban)
-/// adds a resident entry plus a durable redb row — slow-burn memory/disk
-/// exhaustion across restarts (audit M-6). 10k entries at ~100 B/row is a
-/// few MB of state; genuine ban pressure on honest deployments sits
-/// orders of magnitude below this. Eviction order: soonest-expiring first
-/// (temporary bans before permanent), so the least-valuable entries leave
-/// first and the cap degrades gracefully instead of refusing new bans.
+/// Bound live ban memory under handshake/penalty pressure. Automatic bans are
+/// process-local and use at most 8976 entries; operators have reserved capacity
+/// and can reclaim automatic slots up to this total limit.
 pub(crate) const MAX_BANS: usize = 10_000;
+const OPERATOR_BAN_RESERVE: usize = 1024;
 
 /// Cadence for the expired-ban sweep. Expired entries stop being enforced
 /// immediately (`is_banned` checks `until`), but without a sweep they stay
 /// resident until process restart. One hour keeps memory tidy at trivial
 /// cost; the sweep is O(n) over a map capped at [`MAX_BANS`].
 pub(crate) const BAN_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Upper bound on per-IP penalty scores kept for disconnected peers. A peer
+/// that leaves with a non-zero score gets it back when the same IP connects
+/// again, so a disconnect does not reset misbehaviour scoring. Entries decay
+/// like a live score and are dropped once they reach zero; at the cap the
+/// lowest-scored entry is evicted first.
+pub(crate) const MAX_RETAINED_SCORES: usize = 4096;
 
 /// Upper bound on PeerSpec entries included in one outbound `Peers`
 /// reply. Scala parses inbound Peers with
@@ -72,6 +75,11 @@ pub(crate) const BAN_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// IP blacklist closing all connections. Scala itself only sends
 /// `maxToSend / 8` = 8 specs, so clamping well below 64 costs nothing.
 pub const MAX_SHARED_PEER_SPECS: usize = 48;
+
+/// Upper bound on PeerSpec entries taken from one inbound `Peers` reply.
+/// Matches Scala's `maxPeerSpecObjects = 64`; the parser stays more
+/// lenient (100) so a slightly larger reply is truncated, not rejected.
+pub const MAX_ACCEPTED_PEER_SPECS: usize = 64;
 
 /// Minimum gap between `storage_error` ERROR log lines for the SAME
 /// write-through operation (issue #281 review fix P2-1) — mirrors
@@ -85,7 +93,15 @@ pub struct PeerManager {
     peers: HashMap<PeerId, PeerInfo>,
     /// Ban list: IP → ban expiry. Separate from peers so bans survive disconnection.
     bans: HashMap<IpAddr, BanEntry>,
+    /// Penalty scores of disconnected peers, keyed by canonical IP and
+    /// restored on the next connection from that IP. Bounded by
+    /// [`MAX_RETAINED_SCORES`].
+    retained_scores: HashMap<IpAddr, PeerScore>,
     known_addresses: Vec<KnownPeer>,
+    /// Recovery attempts do not feed dial backoff. Keep the marker through
+    /// removal/timeout until success or the next registration, so a late
+    /// failure event from the same attempt cannot escalate backoff either.
+    recovery_dials: HashSet<SocketAddr>,
     our_session_id: i64,
     limits: PeerLimits,
     /// Persistent address book. Optional so tests and callers that don't
@@ -123,12 +139,16 @@ pub struct PeerManager {
     /// and gossipable like any other, which is what a LAN devnet needs to
     /// form by gossip. See [`is_routable_for_p2p`].
     allow_local: bool,
+    /// Addresses this node itself listens on or declares. Gossip naming
+    /// one of them is not added to the dial pool.
+    self_addresses: HashSet<SocketAddr>,
 }
 
 #[derive(Debug, Clone)]
 struct BanEntry {
     until: Instant,
     count: u32,
+    operator: bool,
 }
 
 impl PeerManager {
@@ -140,7 +160,9 @@ impl PeerManager {
         Self {
             peers: HashMap::new(),
             bans: HashMap::new(),
+            retained_scores: HashMap::new(),
             known_addresses: Vec::new(),
+            recovery_dials: HashSet::new(),
             our_session_id: session_id,
             limits,
             book: None,
@@ -149,7 +171,29 @@ impl PeerManager {
             last_storage_error: std::cell::RefCell::new(None),
             storage_error_log_state: std::cell::RefCell::new(HashMap::new()),
             allow_local: false,
+            self_addresses: HashSet::new(),
         }
+    }
+
+    /// Register addresses that identify this node (declared and bind
+    /// addresses). Gossip naming them is ignored.
+    pub fn set_self_addresses(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {
+        self.self_addresses = addrs.into_iter().collect();
+    }
+
+    /// Record that a `GetPeers` was sent to `addr`.
+    pub fn note_get_peers_sent(&mut self, addr: &PeerId, now: Instant) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            peer.note_get_peers_sent(now);
+        }
+    }
+
+    /// Whether a `Peers` message from `addr` answers a recent `GetPeers`.
+    /// Consumes the allowance; unsolicited replies return `false`.
+    pub fn take_peers_reply_allowance(&mut self, addr: &PeerId, now: Instant) -> bool {
+        self.peers
+            .get_mut(addr)
+            .is_some_and(|peer| peer.take_peers_reply_allowance(now))
     }
 
     /// Set the operator's `[peers] allow_local` policy. Called once at
@@ -166,6 +210,14 @@ impl PeerManager {
     /// Attach a persistent address book. Subsequent lifecycle hooks
     /// (handshake, dial outcome, gossip ingest, ban) will write through.
     /// Idempotent: replaces any existing handle.
+    /// Peer database budget and cumulative page-cache evictions, or zeros when unavailable.
+    pub fn address_book_cache_metrics(&self) -> (usize, u64) {
+        self.book
+            .as_ref()
+            .map(|b| b.cache_metrics())
+            .unwrap_or_default()
+    }
+
     pub fn set_address_book(&mut self, book: Arc<AddressBook>) {
         self.book = Some(book);
     }
@@ -183,7 +235,22 @@ impl PeerManager {
     /// Attempt to register a new outbound connection. Returns Err if limits prevent it.
     pub fn register_outbound(&mut self, addr: PeerId, now: Instant) -> Result<(), ConnectError> {
         self.check_can_connect(addr, now)?;
-        self.peers.insert(addr, PeerInfo::new_outbound(addr, now));
+        self.recovery_dials.remove(&addr);
+        let mut info = PeerInfo::new_outbound(addr, now);
+        self.restore_score(&mut info, now);
+        self.peers.insert(addr, info);
+        Ok(())
+    }
+
+    /// Register a starvation-recovery dial under the usual connection limits.
+    /// Failures of this attempt leave both memory and the address book alone.
+    pub fn register_recovery_outbound(
+        &mut self,
+        addr: PeerId,
+        now: Instant,
+    ) -> Result<(), ConnectError> {
+        self.register_outbound(addr, now)?;
+        self.recovery_dials.insert(addr);
         Ok(())
     }
 
@@ -199,7 +266,10 @@ impl PeerManager {
         if inbound_count >= max_inbound {
             return Err(ConnectError::TooManyInbound);
         }
-        self.peers.insert(addr, PeerInfo::new_inbound(addr, now));
+        self.recovery_dials.remove(&addr);
+        let mut info = PeerInfo::new_inbound(addr, now);
+        self.restore_score(&mut info, now);
+        self.peers.insert(addr, info);
         Ok(())
     }
 
@@ -365,7 +435,9 @@ impl PeerManager {
         } else {
             None
         };
-        self.peers.remove(addr);
+        if let Some(peer) = self.peers.remove(addr) {
+            self.retain_score(&peer, Instant::now());
+        }
         if let Some(dial_addr) = dial_addr {
             self.persist_touch(dial_addr);
         }
@@ -391,6 +463,10 @@ impl PeerManager {
             }
             self.record_ban(addr.ip(), now, false);
             self.peers.remove(addr);
+            // The ban record carries the escalation from here on; a fresh
+            // connection after it expires starts from a clean score.
+            self.retained_scores
+                .remove(&crate::peer::canonical_ip(addr.ip()));
         }
         outcome
     }
@@ -429,6 +505,14 @@ impl PeerManager {
         self.peers.get(addr)
     }
 
+    /// Connected peers that sent at least `least` bytes since the last call.
+    pub fn take_receiving(&mut self, least: u64) -> Vec<PeerId> {
+        self.peers
+            .values_mut()
+            .filter_map(|p| (p.take_received() >= least && p.is_connected()).then_some(p.addr))
+            .collect()
+    }
+
     pub fn connected_count(&self) -> usize {
         self.peers.values().filter(|p| p.is_connected()).count()
     }
@@ -458,7 +542,7 @@ impl PeerManager {
 
     /// Check if an IP is currently banned (ban list, not peer table).
     pub fn is_banned(&self, addr: &SocketAddr, now: Instant) -> bool {
-        if let Some(entry) = self.bans.get(&addr.ip()) {
+        if let Some(entry) = self.bans.get(&crate::peer::canonical_ip(addr.ip())) {
             return now < entry.until;
         }
         false
@@ -498,14 +582,8 @@ impl PeerManager {
     /// `GetPeers` to a random peer every `getPeersInterval`) so a
     /// silent-but-connected peer cannot monopolize gossip rounds.
     ///
-    /// `seed` is an arbitrary `u64` (caller typically passes
-    /// `SystemTime::now()` nanos or a process-local counter); it's
-    /// used modulo the eligible-peer count to pick an index over the
-    /// address-sorted list. Tests pass explicit seeds for
-    /// determinism; production callers pass a per-tick wall-clock
-    /// value. The randomness floor is "caller chooses entropy" —
-    /// good enough for non-cryptographic gossip rotation without
-    /// pulling in a `rand` dependency.
+    /// Production callers supply OS randomness; tests inject explicit seeds.
+    /// The seed selects an index over the address-sorted eligible peers.
     ///
     /// Returns `None` if no non-degraded connected peer exists. Caller
     /// is expected to space invocations by [`GOSSIP_INTERVAL`].
@@ -723,7 +801,10 @@ impl PeerManager {
     /// every `GetPeers`) and counting every routable spec as "added"
     /// produces misleading dial-pool diagnostics.
     pub fn add_known_address(&mut self, addr: SocketAddr, origin: PeerOrigin) -> AddKnownOutcome {
-        if !origin.is_seed() && !is_routable_for_p2p(&addr, self.allow_local) {
+        if !origin.is_seed()
+            && (!is_routable_for_p2p(&addr, self.allow_local)
+                || self.self_addresses.contains(&addr))
+        {
             return AddKnownOutcome::FilteredNonRoutable;
         }
         if let Some(existing) = self.known_addresses.iter_mut().find(|k| k.addr == addr) {
@@ -763,7 +844,8 @@ impl PeerManager {
             if new_priority <= worst_priority {
                 return AddKnownOutcome::DroppedPoolFull;
             }
-            self.known_addresses.swap_remove(worst_idx);
+            let removed = self.known_addresses.swap_remove(worst_idx);
+            self.recovery_dials.remove(&removed.addr);
         }
 
         self.known_addresses.push(KnownPeer {
@@ -787,16 +869,29 @@ impl PeerManager {
         }
     }
 
-    /// Restore a ban from disk. Idempotent — replaces any existing entry
-    /// for the same IP. Does not write back through to the book.
+    /// Restore a ban from disk without writing back. Mapped and native IPv4
+    /// records share one identity; preserve the strongest expiry and count if
+    /// both representations were persisted by an older node.
     pub fn restore_ban(&mut self, ip: IpAddr, until: Instant, count: u32) {
-        self.bans.insert(ip, BanEntry { until, count });
+        self.bans
+            .entry(crate::peer::canonical_ip(ip))
+            .and_modify(|entry| {
+                entry.until = entry.until.max(until);
+                entry.count = entry.count.max(count);
+            })
+            .or_insert(BanEntry {
+                until,
+                count,
+                operator: true,
+            });
     }
 
     /// Record a dial failure against a known address. Increments the
     /// consecutive-failure counter and stamps `last_failure = now` so
     /// `addresses_to_connect` will skip this address until the backoff
     /// window elapses (see `DIAL_BACKOFF_SECS`).
+    ///
+    /// Recovery attempts are a no-op in memory and on disk.
     ///
     /// Fully a no-op — in memory *and* on disk — for an address the dial
     /// pool does not hold. Backoff is a fact about an address we chose to
@@ -810,6 +905,9 @@ impl PeerManager {
     /// stub is routable enough to survive the boot purge and be replayed
     /// into the dial pool (issue #298 review, P1-1).
     pub fn mark_dial_failed(&mut self, addr: &SocketAddr, now: Instant) {
+        if self.recovery_dials.contains(addr) {
+            return;
+        }
         let Some(k) = self.known_addresses.iter_mut().find(|k| k.addr == *addr) else {
             return;
         };
@@ -821,6 +919,7 @@ impl PeerManager {
     /// Record a successful handshake. Clears the backoff state so future
     /// failures start fresh from the shortest delay.
     pub fn mark_dial_succeeded(&mut self, addr: &SocketAddr, now: Instant) {
+        self.recovery_dials.remove(addr);
         if let Some(k) = self.known_addresses.iter_mut().find(|k| k.addr == *addr) {
             k.last_failure = None;
             k.consecutive_failures = 0;
@@ -936,6 +1035,49 @@ impl PeerManager {
             .collect()
     }
 
+    /// Select up to four backoff-bypassing addresses only when starved.
+    /// Seeds precede previously seen peers, then fewer failures and older
+    /// failures win. `rotation` is the recovery batch index: batch `n`
+    /// starts `n` batches into that order and wraps, so successive batches
+    /// sweep every eligible address instead of retrying a leading group that
+    /// never answers. Recovery failures leave the order unchanged, so the
+    /// sweep is stable. Routability, bans, existing sessions and connection
+    /// limits still apply.
+    pub fn addresses_for_recovery(
+        &self,
+        now: Instant,
+        limit: usize,
+        rotation: usize,
+    ) -> Vec<SocketAddr> {
+        if self.connected_count() > 0 || !self.addresses_to_connect(now, 1).is_empty() {
+            return Vec::new();
+        }
+        let priority = |k: &KnownPeer| {
+            (
+                !k.origin.is_seed(),
+                k.last_seen.is_none(),
+                k.consecutive_failures,
+                k.last_failure,
+            )
+        };
+        let mut eligible: Vec<_> = self
+            .known_addresses
+            .iter()
+            .filter(|k| {
+                (k.origin.is_seed() || is_routable_for_p2p(&k.addr, self.allow_local))
+                    && self.check_can_connect(k.addr, now).is_ok()
+            })
+            .collect();
+        eligible.sort_by_key(|k| (priority(k), k.addr));
+        let take = limit.min(4).min(self.outbound_deficit());
+        if take == 0 || eligible.is_empty() {
+            return Vec::new();
+        }
+        let offset = rotation.wrapping_mul(take) % eligible.len();
+        eligible.rotate_left(offset);
+        eligible.into_iter().take(take).map(|k| k.addr).collect()
+    }
+
     /// Whether we need more outbound connections.
     pub fn needs_outbound(&self) -> bool {
         self.count_by_direction(Direction::Outbound) < self.limits.target_outbound
@@ -1003,7 +1145,9 @@ impl PeerManager {
                     "peer removed: idle timeout",
                 );
             }
-            self.peers.remove(addr);
+            if let Some(peer) = self.peers.remove(addr) {
+                self.retain_score(&peer, now);
+            }
         }
         to_remove
             .into_iter()
@@ -1069,6 +1213,72 @@ impl PeerManager {
             .any(|k| k.addr == *addr && k.origin.is_seed())
     }
 
+    /// Keep a departing peer's penalty score under its IP so the next
+    /// connection from the same address continues from it. Zero scores are
+    /// not kept. When the IP already has a retained score (several
+    /// connections from one address), the higher one wins.
+    fn retain_score(&mut self, peer: &PeerInfo, now: Instant) {
+        let score = peer.score.effective_score(now);
+        if score <= 0 {
+            return;
+        }
+        let ip = crate::peer::canonical_ip(peer.addr.ip());
+        let keep = match self.retained_scores.get(&ip) {
+            Some(existing) => existing.effective_score(now) < score,
+            None => true,
+        };
+        if keep {
+            self.retained_scores.insert(ip, peer.score.clone());
+        }
+        if self.retained_scores.len() > MAX_RETAINED_SCORES {
+            self.retained_scores
+                .retain(|_, s| s.effective_score(now) > 0);
+            while self.retained_scores.len() > MAX_RETAINED_SCORES {
+                let Some(victim) = self
+                    .retained_scores
+                    .iter()
+                    .min_by_key(|(_, s)| s.effective_score(now))
+                    .map(|(ip, _)| *ip)
+                else {
+                    break;
+                };
+                self.retained_scores.remove(&victim);
+            }
+        }
+    }
+
+    /// Seed a new connection's score from the score its IP left with, and
+    /// from any other live connection of the same IP, so penalties follow
+    /// the address rather than the connection.
+    fn restore_score(&mut self, info: &mut PeerInfo, now: Instant) {
+        let ip = crate::peer::canonical_ip(info.addr.ip());
+        let mut best = self.retained_scores.remove(&ip);
+        for live in self
+            .peers
+            .values()
+            .filter(|p| crate::peer::canonical_ip(p.addr.ip()) == ip)
+        {
+            if best
+                .as_ref()
+                .is_none_or(|b| b.effective_score(now) < live.score.effective_score(now))
+            {
+                best = Some(live.score.clone());
+            }
+        }
+        if let Some(score) = best {
+            if score.effective_score(now) > 0 {
+                info.score = score;
+            }
+        }
+    }
+
+    /// Penalty score retained for a disconnected IP, if any (after decay).
+    pub fn retained_score(&self, ip: IpAddr, now: Instant) -> Option<i32> {
+        self.retained_scores
+            .get(&crate::peer::canonical_ip(ip))
+            .map(|s| s.effective_score(now))
+    }
+
     fn check_can_connect(&self, addr: PeerId, now: Instant) -> Result<(), ConnectError> {
         // Banned
         if self.is_banned(&addr, now) {
@@ -1086,28 +1296,40 @@ impl PeerManager {
         let ip_count = self
             .peers
             .values()
-            .filter(|p| p.addr.ip() == addr.ip())
+            .filter(|p| {
+                crate::peer::canonical_ip(p.addr.ip()) == crate::peer::canonical_ip(addr.ip())
+            })
             .count();
         if ip_count >= self.limits.per_ip_limit {
             return Err(ConnectError::PerIpLimitReached);
         }
-        // Per-subnet limit (IPv4 /16)
-        if let IpAddr::V4(ip) = addr.ip() {
-            let subnet = [ip.octets()[0], ip.octets()[1]];
-            let subnet_count = self
-                .peers
-                .values()
-                .filter(|p| p.subnet() == Some(subnet))
-                .count();
-            if subnet_count >= self.limits.per_subnet_limit {
-                return Err(ConnectError::PerSubnetLimitReached);
-            }
+        // Pending handshakes and both connection directions count against the
+        // same IPv4 /16 or IPv6 /48 group budget.
+        let group = limits::network_group(addr.ip());
+        let group_count = self
+            .peers
+            .values()
+            .filter(|p| limits::network_group(p.addr.ip()) == group)
+            .count();
+        if group_count >= self.limits.per_subnet_limit {
+            return Err(ConnectError::PerSubnetLimitReached);
         }
         Ok(())
     }
 
     /// Record a ban in the ban list (separate from peer table).
     fn record_ban(&mut self, ip: IpAddr, now: Instant, permanent: bool) {
+        let ip = crate::peer::canonical_ip(ip);
+        // Bans are IP-wide, including other ports and pending handshakes.
+        self.peers
+            .retain(|addr, _| crate::peer::canonical_ip(addr.ip()) != ip);
+        if self
+            .bans
+            .get(&ip)
+            .is_some_and(|entry| entry.operator && now < entry.until)
+        {
+            return;
+        }
         let existing_count = self.bans.get(&ip).map(|e| e.count).unwrap_or(0);
         let duration = if permanent {
             Duration::from_secs(365 * 24 * 60 * 60)
@@ -1125,31 +1347,31 @@ impl PeerManager {
             BanEntry {
                 until: now + duration,
                 count,
+                operator: false,
             },
         );
-        self.persist_ban(ip, duration, count, permanent);
-        self.enforce_ban_cap_to(MAX_BANS);
+        let operators = self.bans.values().filter(|entry| entry.operator).count();
+        self.enforce_ban_cap_to(
+            (MAX_BANS - OPERATOR_BAN_RESERVE).min(MAX_BANS.saturating_sub(operators)),
+        );
     }
 
-    /// Keep the ban list within `max`, evicting soonest-expiring entries
-    /// first (temporary before permanent — `permanent` bans carry a 1-year
-    /// `until`, so pure expiry ordering already deprioritizes them).
-    /// Evicted IPs are dropped from the persisted table too, so both
-    /// representations stay within cap. Production passes [`MAX_BANS`];
+    /// Limit automatic entries, reserving capacity for operator bans. Automatic
+    /// pressure never evicts an operator entry. Production reserves 1024 slots;
     /// tests pass a smaller bound to exercise the eviction path without
     /// ten thousand redb writes.
     fn enforce_ban_cap_to(&mut self, max: usize) {
-        while self.bans.len() > max {
+        while self.bans.values().filter(|entry| !entry.operator).count() > max {
             let Some(victim) = self
                 .bans
                 .iter()
+                .filter(|(_, entry)| !entry.operator)
                 .min_by_key(|(_, entry)| entry.until)
                 .map(|(ip, _)| *ip)
             else {
                 break;
             };
             self.bans.remove(&victim);
-            self.unban_persisted(victim);
         }
     }
 
@@ -1158,7 +1380,7 @@ impl PeerManager {
     /// Expired bans are already unenforced (`is_banned` / `currently_banned_ips`
     /// compare against `until`), so this is pure hygiene: without it, entries
     /// linger in memory until restart and their redb rows forever. Cadence is
-    /// gated internally to [`BAN_SWEEP_INTERVAL`] — the first call runs
+    /// gated internally to `BAN_SWEEP_INTERVAL` — the first call runs
     /// immediately, later calls between sweeps are cheap no-ops. Returns the
     /// number of entries removed.
     pub fn sweep_expired_bans(&mut self, now: Instant) -> usize {
@@ -1173,9 +1395,12 @@ impl PeerManager {
             .map(|(ip, _)| *ip)
             .collect();
         for ip in &expired {
-            self.bans.remove(ip);
-            self.unban_persisted(*ip);
+            if self.bans.remove(ip).is_some_and(|entry| entry.operator) {
+                self.unban_persisted(*ip);
+            }
         }
+        self.retained_scores
+            .retain(|_, s| s.effective_score(now) > 0);
         expired.len()
     }
 

@@ -23,6 +23,23 @@ pub struct Transaction {
     pub output_candidates: Vec<ErgoBoxCandidate>,
 }
 
+impl Transaction {
+    /// Items without data in the context extensions and outputs
+    /// ([`crate::sigma_value::SigmaValue::dataless_items`]). Saturates.
+    pub fn dataless_items(&self) -> u64 {
+        let extensions = self
+            .inputs
+            .iter()
+            .flat_map(|input| input.spending_proof.extension().values.values())
+            .map(|(_, value)| value.dataless_items());
+        self.output_candidates
+            .iter()
+            .map(ErgoBoxCandidate::dataless_items)
+            .chain(extensions)
+            .fold(0, u64::saturating_add)
+    }
+}
+
 /// Pre-signing form of a [`Transaction`]: every spending input still
 /// carries its caller-supplied context extension but the proof has not
 /// yet been computed, so [`UnsignedInput`] is used in place of [`Input`].
@@ -110,6 +127,7 @@ fn write_transaction_tail(
     data_inputs: &[DataInput],
     token_table: &[TokenId],
     output_candidates: &[ErgoBoxCandidate],
+    received_tree_sizes: bool,
 ) -> Result<(), WriteError> {
     w.put_u16(data_inputs.len() as u16);
     for di in data_inputs {
@@ -121,7 +139,11 @@ fn write_transaction_tail(
     }
     w.put_u16(output_candidates.len() as u16);
     for out in output_candidates {
-        write_ergo_box_candidate_indexed(w, out, token_table)?;
+        if received_tree_sizes {
+            crate::ergo_box::write_ergo_box_candidate_indexed_for_wire_check(w, out, token_table)?;
+        } else {
+            write_ergo_box_candidate_indexed(w, out, token_table)?;
+        }
     }
     Ok(())
 }
@@ -162,6 +184,25 @@ fn read_transaction_tail_after_inputs(
 /// (full spending proofs), data inputs, the per-tx distinct token ID
 /// table, and outputs serialized in indexed mode against that table.
 pub fn write_transaction(w: &mut VlqWriter, tx: &Transaction) -> Result<(), WriteError> {
+    write_transaction_inner(w, tx, false)
+}
+
+/// Serialize for the wire canonicality check, preserving parser-accepted
+/// context-extension encodings and declared output tree sizes. Scala accepts
+/// TrueLeaf/FalseLeaf in extensions and mismatched tree sizes, but normalizes
+/// both in bytesToSign. Other fields use the normal canonical encoders.
+pub fn write_transaction_preserving_extension_encodings(
+    w: &mut VlqWriter,
+    tx: &Transaction,
+) -> Result<(), WriteError> {
+    write_transaction_inner(w, tx, true)
+}
+
+fn write_transaction_inner(
+    w: &mut VlqWriter,
+    tx: &Transaction,
+    received_extensions: bool,
+) -> Result<(), WriteError> {
     let token_table = extract_distinct_token_ids(&tx.output_candidates);
     check_transaction_collection_bounds(
         tx.inputs.len(),
@@ -171,13 +212,122 @@ pub fn write_transaction(w: &mut VlqWriter, tx: &Transaction) -> Result<(), Writ
     )?;
     w.put_u16(tx.inputs.len() as u16);
     for input in &tx.inputs {
-        write_input(w, input)?;
+        if received_extensions {
+            w.put_bytes(input.box_id.as_bytes());
+            let proof = &input.spending_proof;
+            if proof.proof.len() > u16::MAX as usize {
+                return Err(WriteError::InvalidData("spending proof exceeds u16".into()));
+            }
+            w.put_u16(proof.proof.len() as u16);
+            w.put_bytes(&proof.proof);
+            w.put_bytes(proof.received_extension_bytes());
+        } else {
+            write_input(w, input)?;
+        }
     }
-    write_transaction_tail(w, &tx.data_inputs, &token_table, &tx.output_candidates)
+    write_transaction_tail(
+        w,
+        &tx.data_inputs,
+        &token_table,
+        &tx.output_candidates,
+        received_extensions,
+    )
 }
+
+/// Read one transaction where the version of the chain is not at hand, for its
+/// id and contents. This decides nothing about validity: a caller that accepts
+/// transactions reads them in the context of the block they would enter.
+///
+/// The newest script version comes first, then the default one. Also returns how
+/// many bytes the transaction took.
+pub fn read_transaction_of_any_version(bytes: &[u8]) -> Result<(Transaction, usize), ReadError> {
+    let mut r = VlqReader::new(bytes).with_activated_script_version(NEWEST_SCRIPT_VERSION);
+    match read_transaction(&mut r) {
+        Ok(tx) => Ok((tx, r.position())),
+        Err(error) => {
+            let mut r = VlqReader::new(bytes);
+            match read_transaction(&mut r) {
+                Ok(tx) => Ok((tx, r.position())),
+                Err(_) => Err(error),
+            }
+        }
+    }
+}
+
+/// The script version of the newest block version, 4.
+pub const NEWEST_SCRIPT_VERSION: u8 = 3;
 
 /// Decode the wire form produced by [`write_transaction`].
 pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {
+    // A transaction is always a top-level parse, so the nesting budget must
+    // start unconsumed. The base is scoped state restored by the nested box
+    // reader on both its paths; this catches a future path that sets it without
+    // restoring, where the symptom would otherwise be a node that rejects valid
+    // input with a depth error it can never explain.
+    debug_assert_eq!(
+        r.nesting_depth_base(),
+        0,
+        "nesting depth base leaked into a top-level transaction parse"
+    );
+    // The new reader also starts at level 0: levels a degraded tree leaked
+    // in an earlier transaction of the same block do not count here.
+    let saved_leaked = r.leaked_levels();
+    r.set_leaked_levels(0);
+    // Likewise its constant store: a store a script kept unparsed left in an
+    // earlier transaction is not on this one's reader.
+    let saved_store = r.replace_constant_store(None);
+    let result = with_fresh_binding_store(r, read_transaction_parts);
+    r.replace_constant_store(saved_store);
+    r.set_leaked_levels(saved_leaked);
+    result
+}
+
+/// Read the bytes of a transaction whose id is known, for a caller that does not
+/// know the script version they were admitted under. The reading without a
+/// version is tried first.
+pub fn read_transaction_with_id(bytes: &[u8], id: &[u8; 32]) -> Result<Transaction, ReadError> {
+    let mut failed = None;
+    for version in [None, Some(3), Some(2), Some(1), Some(0)] {
+        let mut r = VlqReader::new(bytes);
+        r.set_activated_script_version(version);
+        let read = read_transaction(&mut r).and_then(|tx| {
+            if r.is_empty() {
+                Ok(tx)
+            } else {
+                Err(ReadError::InvalidData("bytes after the transaction".into()))
+            }
+        });
+        match read {
+            Ok(tx) if transaction_id(&tx).is_ok_and(|read| read.as_bytes() == id) => return Ok(tx),
+            Ok(_) => {}
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        }
+    }
+    Err(failed.unwrap_or_else(|| ReadError::InvalidData("the transaction has another id".into())))
+}
+
+/// `ErgoTransactionSerializer.parse` wraps every transaction in a new
+/// `SigmaByteReader`, standalone or inside a block section, so each one starts
+/// with an empty `valDefTypeStore`: a binding in an earlier tree or context
+/// extension of the same transaction resolves a later `ValUse`, one from
+/// another transaction does not. The caller's store is restored afterwards.
+pub(crate) fn with_fresh_binding_store<T>(
+    r: &mut VlqReader,
+    read: impl FnOnce(&mut VlqReader) -> Result<T, ReadError>,
+) -> Result<T, ReadError> {
+    let saved = r.val_bindings().cloned();
+    let saved_types = r.binding_types().cloned();
+    r.set_val_bindings(Some(Default::default()));
+    r.set_binding_types(None);
+    let result = read(r);
+    r.set_val_bindings(saved);
+    r.set_binding_types(saved_types);
+    result
+}
+
+fn read_transaction_parts(r: &mut VlqReader) -> Result<Transaction, ReadError> {
     let input_count = r.get_u16()? as usize;
     let mut inputs = Vec::with_capacity(input_count);
     for _ in 0..input_count {
@@ -209,11 +359,21 @@ pub fn write_unsigned_transaction(
     for input in &utx.inputs {
         write_unsigned_input(w, input)?;
     }
-    write_transaction_tail(w, &utx.data_inputs, &token_table, &utx.output_candidates)
+    write_transaction_tail(
+        w,
+        &utx.data_inputs,
+        &token_table,
+        &utx.output_candidates,
+        false,
+    )
 }
 
 /// Decode the wire form produced by [`write_unsigned_transaction`].
 pub fn read_unsigned_transaction(r: &mut VlqReader) -> Result<UnsignedTransaction, ReadError> {
+    with_fresh_binding_store(r, read_unsigned_transaction_parts)
+}
+
+fn read_unsigned_transaction_parts(r: &mut VlqReader) -> Result<UnsignedTransaction, ReadError> {
     let input_count = r.get_u16()? as usize;
     let mut inputs = Vec::with_capacity(input_count);
     for _ in 0..input_count {
@@ -253,7 +413,13 @@ pub fn bytes_to_sign_into(w: &mut VlqWriter, tx: &Transaction) -> Result<(), Wri
     for input in &tx.inputs {
         write_input_to_sign(w, input)?;
     }
-    write_transaction_tail(w, &tx.data_inputs, &token_table, &tx.output_candidates)
+    write_transaction_tail(
+        w,
+        &tx.data_inputs,
+        &token_table,
+        &tx.output_candidates,
+        false,
+    )
 }
 
 /// Serialize a signed transaction in bytes_to_sign form: each input's proof
@@ -307,6 +473,9 @@ mod tests {
             version: 0,
             has_size: true,
             constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's
@@ -315,7 +484,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -336,6 +507,55 @@ mod tests {
             tokens,
             AdditionalRegisters::empty(),
         )
+        .unwrap()
+    }
+
+    /// SANTA's `degraded_tree_depth_leak` tree: size-flagged v3,
+    /// `BoolToSigmaProp(LogicalNot^8(<0xfd>))`. The unknown opcode throws a
+    /// `ValidationException` with 10 levels open, and the tree degrades.
+    const LEAKS_10: &str = "0b0ad1efefefefefefefeffd";
+
+    /// `sigmaProp(true)`, sizeless v0.
+    const TRUE_TREE: &str = "0008d3";
+
+    /// A size-flagged tree of `version` over `body` (under 128 bytes).
+    fn sized_tree(version: u8, body: &str) -> String {
+        format!("{:02x}{:02x}{body}", 0x08 | version, body.len() / 2)
+    }
+
+    /// An n-deep register value: a tuple node over n - 1 `LogicalNot` nodes
+    /// and a Byte constant. The item's type is Boolean at any depth, so this
+    /// tests leaked VALUE levels independently of the limits on types.
+    fn nested_value(n: usize) -> String {
+        format!("8601{}0200", "ef".repeat(n - 1))
+    }
+
+    /// An `SBox` constant: an output (txid 0, index 0) under `tree`.
+    fn box_constant(tree: &str) -> String {
+        format!("63c0843d{tree}010000{}00", "00".repeat(32))
+    }
+
+    fn output(tree: &str, registers: &[String]) -> String {
+        format!(
+            "c0843d{tree}0100{:02x}{}",
+            registers.len(),
+            registers.concat()
+        )
+    }
+
+    /// One input (SANTA's box id, empty proof) whose context extension holds
+    /// `extension`, then the outputs.
+    fn transaction_hex(extension: &[String], outputs: &[String]) -> Vec<u8> {
+        let values: String = (0..)
+            .zip(extension)
+            .map(|(id, value): (u8, _)| format!("{id:02x}{value}"))
+            .collect();
+        hex::decode(format!(
+            "0155e925cba0a46aaee2ccbf49d5fa861ec5978b4810d3506e996e1d4e70ee0d9800{:02x}{values}0000{:02x}{}",
+            extension.len(),
+            outputs.len(),
+            outputs.concat()
+        ))
         .unwrap()
     }
 
@@ -694,6 +914,109 @@ mod tests {
 
     // ----- oracle parity -----
 
+    /// Scala writes a transaction's outputs back from their parsed trees and
+    /// registers, so its id commits to the canonical bytes even when the wire
+    /// carries a non-canonical form the reference accepts. Vectors from SANTA
+    /// `Transaction.tree_count_wrap` #0-#2 and `Transaction.tree_parse_acceptance`
+    /// #2/#3 (https://github.com/mwaddip/santa, MIT), plus a TrueLeaf register;
+    /// every expected value is our own sigma-state 6.0.6 JVM run
+    /// (`SantaWireOracle.scala`, and `ErgoTransactionSerializer` for the id).
+    #[test]
+    fn transaction_with_non_canonical_outputs_writes_and_hashes_the_canonical_form() {
+        let prefix =
+            "0100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710000000001c0843d";
+        for (name, output, canonical) in [
+            (
+                "constants count 2^32-1",
+                "1807ffffffff0f08d3010000",
+                "18030008d3010000",
+            ),
+            (
+                "constants count 2^31",
+                "1807808080800808d3010000",
+                "18030008d3010000",
+            ),
+            (
+                "unsized count 2^32-1",
+                "10ffffffff0f08d3010000",
+                "100008d3010000",
+            ),
+            ("TrueLeaf body", "00d17f010000", "00d10101010000"),
+            ("FalseLeaf body", "00d180010000", "00d10100010000"),
+            (
+                "EQ(TrueLeaf, FalseLeaf)",
+                "00d1937f80010000",
+                "00d1938501010000",
+            ),
+            ("TrueLeaf R4", "0008d30100017f", "0008d30100010101"),
+        ] {
+            let bytes = hex::decode(format!("{prefix}{output}")).unwrap();
+            let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+            let tx = read_transaction(&mut r).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert!(r.is_empty(), "{name}");
+            let mut w = VlqWriter::new();
+            write_transaction(&mut w, &tx).unwrap();
+            assert_eq!(
+                hex::encode(w.result()),
+                format!("{prefix}{canonical}"),
+                "{name}"
+            );
+        }
+        // The TrueLeaf-register transaction's id, as the JVM computes it.
+        let bytes = hex::decode(format!("{prefix}0008d30100017f")).unwrap();
+        let tx =
+            read_transaction(&mut VlqReader::new(&bytes).with_activated_script_version(3)).unwrap();
+        assert_eq!(
+            hex::encode(transaction_id(&tx).unwrap().as_bytes()),
+            "9aa2fdeccef1976c7b7dd004a38a51d74429fd9f47486121c8b204b0d6f5650c"
+        );
+    }
+
+    /// The size field of a tree can be written in more bytes than it takes.
+    #[test]
+    fn wire_check_preserves_the_tree_size_field_but_signing_rewrites_it() {
+        let prefix = hex::decode(
+            "0100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710000000001c0843d",
+        )
+        .unwrap();
+        let mut canonical = prefix.clone();
+        canonical.extend_from_slice(&[0x08, 2, 0x08, 0xd3, 1, 0, 0]);
+        let sized = |field: &[u8]| [&prefix, &[0x08][..], field, &[0x08, 0xd3, 1, 0, 0]].concat();
+        for field in [
+            &[2][..],
+            &[0x82, 0],
+            &[0x82, 0x80, 0],
+            &[0x82, 0x80, 0x80, 0],
+        ] {
+            let received = sized(field);
+            let mut r = VlqReader::new(&received).with_activated_script_version(3);
+            let tx = read_transaction(&mut r).unwrap();
+            assert!(r.is_empty());
+            let mut w = VlqWriter::new();
+            write_transaction_preserving_extension_encodings(&mut w, &tx).unwrap();
+            assert_eq!(w.result(), received, "{field:x?}");
+            assert_eq!(bytes_to_sign(&tx).unwrap(), canonical, "{field:x?}");
+        }
+        for declared in [0, 1, 3, 127, 128, i32::MAX as u32, 1 << 31, u32::MAX] {
+            let mut w = VlqWriter::new();
+            w.put_u32(declared);
+            let received = sized(&w.result());
+            let mut r = VlqReader::new(&received).with_activated_script_version(3);
+            assert!(
+                matches!(read_transaction(&mut r), Err(ReadError::HardReject(_))),
+                "declared={declared}"
+            );
+        }
+        // The exception is limited to the size slot. A normalized body still
+        // differs in the wire check, preserving the existing acceptance gates.
+        let mut received = prefix;
+        received.extend_from_slice(&[0x08, 2, 0xd1, 0x7f, 1, 0, 0]); // sigmaProp(TrueLeaf)
+        let tx = read_transaction(&mut VlqReader::new(&received)).unwrap();
+        let mut w = VlqWriter::new();
+        write_transaction_preserving_extension_encodings(&mut w, &tx).unwrap();
+        assert_ne!(w.result(), received);
+    }
+
     /// Scala oracle vector: a 1-in / 1-out transaction whose input's
     /// ContextExtension carries a `Tuple` node (`0x86`) at var 1 and a
     /// `ConcreteCollection` (`0x83`) at var 2. `ErgoTransactionSerializer`
@@ -970,6 +1293,128 @@ mod tests {
                 "output {idx}: box_id mismatch\n  serialized box bytes: {}",
                 hex::encode(&box_bytes),
             );
+        }
+    }
+
+    /// Scala's reader level (`MaxTreeDepth` = 110) goes up on entering a
+    /// value, a data value or a `SigmaBoolean` and down only when it returns.
+    /// A size-delimited tree that degrades keeps every level open at the
+    /// throw for the rest of the transaction's reader. Each case puts
+    /// n nodes and a Byte constant in a later register, at the boundary.
+    /// JVM (ergo 6.0.9, transaction in the context (3, 3)): the accepted twin
+    /// parses, the rejected one throws DeserializeCallDepthExceeded.
+    ///
+    /// - degrades in one of its own outputs' trees: after an unknown opcode
+    ///   (10 levels), an unresolvable method (`BoolToSigmaProp`, 8 `LogicalNot`
+    ///   and the `MethodCall` itself: 10; its receiver and argument returned),
+    ///   or a constant of type `Int => Int`, which has no data serializer
+    ///   (`CheckSerializableTypeCode`, rule 1009: `BoolToSigmaProp`, 7
+    ///   `LogicalNot`, the constant's value and data frames: 10);
+    /// - a pre-v3 tree whose `Option` constant Scala refuses before reading
+    ///   it (`CheckSerializableTypeCode`, rule 1009: `BoolToSigmaProp`, 7
+    ///   `LogicalNot`, the constant's value and data frames: 10), also when
+    ///   the option holds a box whose own tree would leak 10 more;
+    /// - a tree wrapped only for its non-`SigmaProp` root has returned every
+    ///   level (0: 108 accepts);
+    /// - two degraded outputs add up (20: 88 accepts);
+    /// - the degraded box's own registers count it too;
+    /// - so does a tree degrading inside an `SBox` register constant or
+    ///   context-extension value: its box's frames return, the tree's 10 stay.
+    #[test]
+    fn degraded_tree_leaves_its_open_levels_on_the_transaction_reader() {
+        let method = sized_tree(3, &format!("d1{}dc01017f017f", "ef".repeat(8)));
+        let func = sized_tree(3, &format!("d1{}7001040400", "ef".repeat(7)));
+        let root = sized_tree(3, &format!("{}7f", "ef".repeat(9)));
+        let option = sized_tree(2, &format!("d1{}28", "ef".repeat(7)));
+        // `Some(<box whose tree leaks 10>)`: its content is never read.
+        let option_box = sized_tree(
+            2,
+            &format!("d1{}246301{}", "ef".repeat(7), &box_constant(LEAKS_10)[2..]),
+        );
+        let reg = |n| vec![nested_value(n)];
+        let mut cases = Vec::new();
+        for (n, accept) in [(98, true), (99, false)] {
+            let later = output(TRUE_TREE, &reg(n));
+            cases.extend([
+                (
+                    "opcode",
+                    transaction_hex(&[], &[output(LEAKS_10, &[]), later.clone()]),
+                    accept,
+                ),
+                (
+                    "method",
+                    transaction_hex(&[], &[output(&method, &[]), later.clone()]),
+                    accept,
+                ),
+                (
+                    "function",
+                    transaction_hex(&[], &[output(&func, &[]), later.clone()]),
+                    accept,
+                ),
+                (
+                    "same box",
+                    transaction_hex(&[], &[output(LEAKS_10, &reg(n))]),
+                    accept,
+                ),
+                (
+                    "register box",
+                    transaction_hex(
+                        &[],
+                        &[output(TRUE_TREE, &[box_constant(LEAKS_10)]), later.clone()],
+                    ),
+                    accept,
+                ),
+                (
+                    "extension box",
+                    transaction_hex(&[box_constant(LEAKS_10)], &[later]),
+                    accept,
+                ),
+            ]);
+        }
+        for (n, accept) in [(98, true), (99, false)] {
+            let later = output(TRUE_TREE, &reg(n));
+            cases.push((
+                "option",
+                transaction_hex(&[], &[output(&option, &[]), later.clone()]),
+                accept,
+            ));
+            cases.push((
+                "option box",
+                transaction_hex(&[], &[output(&option_box, &[]), later]),
+                accept,
+            ));
+        }
+        for (n, accept) in [(108, true), (109, false)] {
+            let later = output(TRUE_TREE, &reg(n));
+            cases.push((
+                "root",
+                transaction_hex(&[], &[output(&root, &[]), later]),
+                accept,
+            ));
+        }
+        for (n, accept) in [(88, true), (89, false)] {
+            let outputs = [
+                output(LEAKS_10, &[]),
+                output(LEAKS_10, &[]),
+                output(TRUE_TREE, &reg(n)),
+            ];
+            cases.push(("two trees", transaction_hex(&[], &outputs), accept));
+        }
+        for (name, bytes, accept) in cases {
+            let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+            let result = read_transaction(&mut r);
+            if accept {
+                let tx = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(r.is_empty(), "{name}");
+                let mut w = VlqWriter::new();
+                write_transaction(&mut w, &tx).unwrap();
+                assert_eq!(w.result(), bytes, "{name}: round trip");
+            } else {
+                assert!(
+                    matches!(result, Err(ReadError::DepthLimitExceeded { .. })),
+                    "{name}: {result:?}"
+                );
+            }
         }
     }
 }

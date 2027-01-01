@@ -21,7 +21,8 @@ sentence. This page says how.
    cargo clippy -p tachys -p tachys-verify -p tachys-net -p tachys-c --all-targets -- -D warnings
    ```
 
-   Both must be clean. (`cargo tests` is `cargo test --workspace` without four of the vendored codec's tests that go
+   Both must be clean. The tests want Rust 1.99 or newer, which the vendored codec asks for; the program itself
+   builds with 1.89. (`cargo tests` is `cargo test --workspace` without four of the vendored codec's tests that go
    by the clock and fail on a busy machine: `.cargo/config.toml`.) CI runs the same, with the phone build and `cargo audit`.
 3. Keep to how the code is written (`AGENTS.md`, "If you are working on this repository", is the full list):
    - formatted with rustfmt, which CI checks: `cargo fmt -p tachys -p tachys-verify -p tachys-net -p tachys-c`
@@ -29,7 +30,7 @@ sentence. This page says how.
    - a command never ends the process, prints through `say!`/`complain!`, and reports through fields: a caller
      must never have to read a sentence to decide anything;
    - tests are named as sentences, need no network, and write only under the system's temporary directory;
-   - `vendor/` is other people's work and is left as upstream wrote it.
+   - `vendor/` is other people's work and is left as upstream wrote it, but for what its `NOTICE.md` lists.
 4. If the change alters what the wallet does, add a numbered finding at the end of `docs/research/findings.md`:
    what was wrong, what changed, then **Tests**, **Run** and **Not run**. Say plainly what is proven and what is
    someone's word. If it changes an answer programs rely on, `docs/maintaining.md` ("Changing what programs rely

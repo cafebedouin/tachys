@@ -15,21 +15,33 @@ use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::WriteError;
-use crate::sigma_type::{read_type, write_type, SigmaType};
+use crate::sigma_type::{read_type, write_type_versioned, SigmaType};
 
 mod avl_tree;
 mod bigint;
 mod boxed;
 mod coll;
+mod shared;
 mod sigma_boolean;
+mod tuple;
 
-pub use sigma_boolean::write_sigma_boolean;
+pub use shared::{SigmaChildren, SigmaChildrenIntoIter, SigmaChildrenIter};
+pub use sigma_boolean::{
+    write_sigma_boolean, write_sigma_boolean_bounded, MAX_SIGMA_PROP_NODES, MAX_SIGMA_TREE_DEPTH,
+};
+pub use tuple::{TupleIter, TupleValues};
 
 use avl_tree::{read_avl_tree, write_avl_tree};
 use bigint::{
     read_bigint_value, read_unsigned_bigint_value, write_bigint_value, write_unsigned_bigint_value,
 };
+pub use boxed::box_index_writable;
+pub(crate) use boxed::holds_unevaluated;
 use boxed::read_opaque_box;
+pub use coll::{
+    collection_node_has_value, has_runtime_type, is_zero_width, pairs_nest_deeper_than,
+    MAX_PAIR_DEPTH,
+};
 use coll::{read_coll, read_option, write_coll, write_option};
 use sigma_boolean::read_sigma_boolean_at_depth;
 
@@ -37,7 +49,7 @@ use sigma_boolean::read_sigma_boolean_at_depth;
 /// atoms (`ProveDlog`, `ProveDHTuple`); inner nodes (`Cand`, `Cor`,
 /// `Cthreshold`) compose them into the conjunctions / disjunctions /
 /// k-of-n thresholds that an [`super::ergo_tree::ErgoTree`] reduces to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum SigmaBoolean {
     /// Statically-known proposition that always evaluates to the wrapped
     /// boolean — used when reduction collapses the tree to a constant.
@@ -58,9 +70,9 @@ pub enum SigmaBoolean {
         v: GroupElement,
     },
     /// Conjunction — every child must be satisfied.
-    Cand(Vec<SigmaBoolean>),
+    Cand(SigmaChildren),
     /// Disjunction — at least one child must be satisfied.
-    Cor(Vec<SigmaBoolean>),
+    Cor(SigmaChildren),
     /// `k`-of-n threshold — at least `k` of the `children` must be
     /// satisfied.
     Cthreshold {
@@ -69,8 +81,14 @@ pub enum SigmaBoolean {
         /// 255 must not be truncated to a `u8`.
         k: u16,
         /// Candidate sub-propositions.
-        children: Vec<SigmaBoolean>,
+        children: SigmaChildren,
     },
+}
+
+pub const MAX_CTHRESHOLD_CHILDREN: usize = 255;
+
+pub fn is_valid_cthreshold_shape(k: u16, n: usize) -> bool {
+    usize::from(k) <= n && n <= MAX_CTHRESHOLD_CHILDREN
 }
 
 /// On-chain AVL+ tree handle: the authenticated digest plus the tree's
@@ -101,6 +119,122 @@ pub struct AvlTreeData {
     /// Signed `i32` for the same wrapping-on-deserialize reason as
     /// `key_length` (Scala `valueLengthOpt: Option[Int]`).
     pub value_length_opt: Option<i32>,
+}
+
+/// What reading an `SBox` value found, kept only where a later read of the
+/// box's bytes alone would not find the same.
+///
+/// sigma-state keeps the `ErgoBox` it parsed and never reads its bytes again.
+/// The evaluator rebuilds a box from its bytes, so it needs this where that
+/// read would differ:
+/// - A box with a tree kept unparsed while the box was read (its script, or one
+///   nested in it or in its registers) is kept as parsed.
+/// - A register holding an item that is not an evaluated value (a tuple or
+///   collection item kept as an expression: a placeholder, a cast, ...,
+///   directly or in a box value nested in a register) was typed by the
+///   constant store current where the box starts. A store that a script kept
+///   unparsed left, or that the enclosing script named, is kept for the
+///   later read, also where such a register is in a box value the script of
+///   the box holds. The item also reads under the script version current
+///   where the box starts, which is kept with it.
+///
+/// A register of the box itself that holds such an item matters to the reader
+/// too: printing the box
+/// (`CBox.toString`) evaluates its registers, and `Tuple.value` /
+/// `ConcreteCollection.value` throw `AssertionError` on such an item. Rule
+/// 1001 prints the root it refuses, so a script whose root holds such a box
+/// is rejected rather than kept unparsed.
+///
+/// It is read context, not part of the value: two box values compare by
+/// their bytes, whatever was found reading them.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConstantPlaceholderSerializer.scala#L15-L25>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CBox.scala#L77-L94>
+#[derive(Clone, Debug, Default)]
+pub struct BoxReadStore(Option<Box<BoxRead>>);
+
+#[derive(Clone, Debug)]
+struct BoxRead {
+    unevaluated_registers: bool,
+    version: u8,
+    store: Option<ergo_primitives::reader::ConstantStore>,
+    parsed: Option<crate::ergo_box::ErgoBox>,
+}
+
+impl BoxReadStore {
+    /// What a box read under script version `version` found: whether its
+    /// registers hold an item that is not an evaluated value; the store to
+    /// keep for a later read (`None` where a fresh reader reproduces the first
+    /// read); and the box as parsed, where a later read of its bytes could end
+    /// differently.
+    pub fn new(
+        unevaluated_registers: bool,
+        version: u8,
+        store: Option<ergo_primitives::reader::ConstantStore>,
+        parsed: Option<crate::ergo_box::ErgoBox>,
+    ) -> Self {
+        let differs = unevaluated_registers || store.is_some() || parsed.is_some();
+        Self(differs.then(|| {
+            Box::new(BoxRead {
+                unevaluated_registers,
+                version,
+                store,
+                parsed,
+            })
+        }))
+    }
+
+    /// The store to install on a reader that reads the box again.
+    pub fn store(&self) -> Option<&ergo_primitives::reader::ConstantStore> {
+        self.0.as_deref().and_then(|read| read.store.as_ref())
+    }
+
+    /// Whether a register holds an item that is not an evaluated value,
+    /// directly or in a nested box value.
+    pub fn registers_hold_unevaluated(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|read| read.unevaluated_registers)
+    }
+
+    /// The script version to read the box again under, where its registers
+    /// hold an item that is not an evaluated value.
+    pub fn version(&self) -> Option<u8> {
+        let read = self.0.as_deref()?;
+        read.unevaluated_registers.then_some(read.version)
+    }
+
+    /// The box as first parsed, kept where reading its bytes again could end
+    /// differently; use it instead of reading them.
+    pub fn parsed_box(&self) -> Option<&crate::ergo_box::ErgoBox> {
+        self.0.as_deref().and_then(|read| read.parsed.as_ref())
+    }
+
+    /// Bytes this read context allocates for itself (not counting the
+    /// constants it shares, see [`Self::kept_constants`], or what the parsed
+    /// box holds, see [`Self::parsed_box`]).
+    pub fn own_allocation(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<BoxRead>())
+    }
+
+    /// The constants of the kept store, with an id equal for every box that
+    /// shares them, so a memory estimate can count them once.
+    pub fn kept_constants(&self) -> Option<(usize, &[(crate::sigma_type::SigmaType, SigmaValue)])> {
+        match self.store()? {
+            ergo_primitives::reader::ConstantStore::Unrestored(store) => Some((
+                store.allocation_id(),
+                crate::ergo_tree::stored_constants(self.store()),
+            )),
+            ergo_primitives::reader::ConstantStore::Own(_) => None,
+        }
+    }
+}
+
+impl PartialEq for BoxReadStore {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A typed sigma value — the runtime form of every constant the wire
@@ -170,8 +304,12 @@ pub enum SigmaValue {
         /// Item values, in wire order.
         items: Vec<SigmaValue>,
     },
+    /// Unevaluated child of a stored Tuple or ConcreteCollection node.
+    /// The outer node is an EvaluatedValue; its children need not be.
+    /// Kept as an expression for serialization, never executed by `.value`.
+    Unevaluated(Box<crate::opcode::Expr>),
     /// Sigma-protocol proposition.
-    SigmaProp(SigmaBoolean),
+    SigmaProp(Box<SigmaBoolean>),
     /// AVL+ tree handle.
     AvlTree(AvlTreeData),
     /// Homogeneous collection — see [`CollValue`] for the layout.
@@ -179,21 +317,86 @@ pub enum SigmaValue {
     /// Optional value.
     Opt(Option<Box<SigmaValue>>),
     /// Heterogeneous tuple.
-    Tuple(Vec<SigmaValue>),
+    Tuple(TupleValues),
     /// Opaque serialized box bytes (used for SBox inline constants).
     /// Preserved verbatim for roundtrip; full structural parsing happens
     /// at the ergo_box layer.
     OpaqueBoxBytes(Vec<u8>),
-    /// Block header (`SHeader`) value — the full parsed header. Carries the
-    /// same data as the block-header wire format; (de)serialized via
-    /// `read_header`/`write_header`. Only reachable on v6 (ErgoTree v3+) trees:
-    /// Scala gates `DataSerializer.{de,}serialize(SHeader)` on
-    /// `isV3OrLaterErgoTreeVersion`, enforced by the evaluator at the
-    /// value-materialization boundary.
-    Header(Box<crate::header::Header>),
+    /// An accepted box whose structured serialization differs from its received
+    /// bytes. Cache the writer form once; identity and proposition reads retain
+    /// the received form. Both byte forms are independent of later accesses.
+    CanonicalBoxBytes {
+        /// Received box bytes, which determine the parsed box identity.
+        bytes: Vec<u8>,
+        /// Bytes emitted when serializing this box as a data value.
+        written: Box<WrittenBox>,
+        /// Whether the registers hold an item that is not an evaluated value,
+        /// and the constant store they were read under. See [`BoxReadStore`].
+        read_store: BoxReadStore,
+    },
+    /// Block header (`SHeader`) value — the full parsed header plus the
+    /// Blake2b256 id of the RETAINED wire slice it was read from (Scala
+    /// `ErgoHeader.serializedId`, `ErgoHeader.scala:132-140,167-180`). The id is
+    /// over the input bytes, not a re-serialization, so a header whose
+    /// non-canonical field encoding canonicalizes on re-serialize still keeps
+    /// the reference's identity basis (`CHeader.equals`/`hashCode` are
+    /// id-based). (De)serialized via `read_sigma_header`/`write_sigma_header`
+    /// (sigma-state's codec, which bounds and writes a v1 PoW distance
+    /// differently from the node's header codec). Only
+    /// reachable on v6 (ErgoTree v3+) trees: Scala gates
+    /// `DataSerializer.{de,}serialize(SHeader)` on `isV3OrLaterErgoTreeVersion`,
+    /// enforced by the evaluator at the value-materialization boundary.
+    ///
+    /// The third field is the retained slice itself (Scala `ErgoHeader.bytes`
+    /// of a parsed header), `Some` for every header [`read_value`] returns and
+    /// `None` for one built from fields. No verdict, id, cost or write reads
+    /// it: writes emit the fields (`DataSerializer.serialize(SHeader)` does
+    /// too, so a non-canonical slice canonicalizes on write) and the id
+    /// already carries the slice's identity. It is kept for callers that need
+    /// the value as the reference holds it.
+    Header(
+        Box<crate::header::Header>,
+        Box<[u8; 32]>,
+        Option<std::sync::Arc<[u8]>>,
+    ),
+}
+
+/// The bytes a [`SigmaValue::CanonicalBoxBytes`] is written as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrittenBox {
+    /// The writer form.
+    pub canonical_bytes: Result<Vec<u8>, WriteError>,
+    /// Pre-v3 writer form, only when it differs from the v3 form.
+    pub legacy_bytes: Option<Result<Vec<u8>, WriteError>>,
 }
 
 impl SigmaValue {
+    /// The items of a collection, tuple or option, or none for any other
+    /// value. Tuple items that carry no data (`Unit`, and tuples of nothing
+    /// else) are left out, so this serves a search for something they cannot
+    /// hold, not a rendering of the value.
+    pub fn children(&self) -> &[SigmaValue] {
+        match self {
+            SigmaValue::Coll(CollValue::Values(items))
+            | SigmaValue::ConcreteCollection { items, .. } => items,
+            SigmaValue::Tuple(items) => items.with_data(),
+            SigmaValue::Opt(Some(inner)) => std::slice::from_ref(&**inner),
+            _ => &[],
+        }
+    }
+
+    /// Items without data in the value ([`SigmaType::carries_no_data`]).
+    /// Saturates.
+    pub fn dataless_items(&self) -> u64 {
+        let own = match self {
+            SigmaValue::Tuple(items) => items.left_out(),
+            _ => 0,
+        };
+        self.children()
+            .iter()
+            .fold(own, |sum, item| sum.saturating_add(item.dataless_items()))
+    }
+
     /// `true` if an actual `Header` value appears anywhere in this value tree.
     /// Scala gates `SHeader` (de)serialization on `isV3OrLaterErgoTreeVersion`
     /// PER MATERIALIZED VALUE (`DataSerializer.deserialize(SHeader)`), not per
@@ -201,10 +404,9 @@ impl SigmaValue {
     /// is NOT gated. Callers gate on this, not on the type containing SHeader.
     pub fn contains_header(&self) -> bool {
         match self {
-            SigmaValue::Header(_) => true,
-            SigmaValue::Coll(CollValue::Values(vs)) | SigmaValue::Tuple(vs) => {
-                vs.iter().any(SigmaValue::contains_header)
-            }
+            SigmaValue::Header(..) => true,
+            SigmaValue::Coll(CollValue::Values(vs)) => vs.iter().any(SigmaValue::contains_header),
+            SigmaValue::Tuple(vs) => vs.with_data().iter().any(SigmaValue::contains_header),
             SigmaValue::Opt(Some(inner)) => inner.contains_header(),
             _ => false,
         }
@@ -216,13 +418,12 @@ impl SigmaValue {
     /// `SOption.OptionTypeCode` pre-v3) — for BOTH `Some` and `None`. So a
     /// materialized `Option` constant (either variant) is rejected on a pre-v3
     /// tree; an empty `Coll[Option[T]]` materializes none and is accepted. Used
-    /// by the pre-v3 constant gates alongside [`contains_header`].
+    /// by the pre-v3 constant gates alongside [`Self::contains_header`].
     pub fn contains_option(&self) -> bool {
         match self {
             SigmaValue::Opt(_) => true,
-            SigmaValue::Coll(CollValue::Values(vs)) | SigmaValue::Tuple(vs) => {
-                vs.iter().any(SigmaValue::contains_option)
-            }
+            SigmaValue::Coll(CollValue::Values(vs)) => vs.iter().any(SigmaValue::contains_option),
+            SigmaValue::Tuple(vs) => vs.with_data().iter().any(SigmaValue::contains_option),
             _ => false,
         }
     }
@@ -261,8 +462,18 @@ pub fn write_constant(
     tpe: &SigmaType,
     val: &SigmaValue,
 ) -> Result<(), WriteError> {
-    write_type(w, tpe)?;
-    write_value(w, tpe, val)
+    write_constant_versioned(w, tpe, val, 3)
+}
+
+/// Write constant data under the ambient ErgoTree serialization version.
+pub fn write_constant_versioned(
+    w: &mut VlqWriter,
+    tpe: &SigmaType,
+    val: &SigmaValue,
+    version: u8,
+) -> Result<(), WriteError> {
+    write_type_versioned(w, tpe, version)?;
+    write_value_versioned(w, tpe, val, version)
 }
 
 /// Read a Constant: type descriptor followed by value data.
@@ -272,11 +483,51 @@ pub fn read_constant(r: &mut VlqReader) -> Result<(SigmaType, SigmaValue), ReadE
     Ok((tpe, val))
 }
 
+/// A constant reached through Scala's `r.getValue()` (registers/extensions),
+/// which enters ValueSerializer before ConstantSerializer/DataSerializer.
+pub(crate) fn read_constant_as_expr(
+    r: &mut VlqReader,
+) -> Result<(SigmaType, SigmaValue), ReadError> {
+    if r.depth_floor() >= crate::opcode::MAX_EXPR_DEPTH {
+        return Err(ReadError::DepthLimitExceeded {
+            max: crate::opcode::MAX_EXPR_DEPTH,
+        });
+    }
+    // The `ValueSerializer.deserialize` frame `getValue` enters.
+    r.enter_level();
+    let tpe = read_type(r)?;
+    let val = read_value_at_depth(r, &tpe, 1)?;
+    r.exit_level();
+    Ok((tpe, val))
+}
+
 // -- Value-only serialization --
 
 /// Write value data for a known type. The caller is responsible for ensuring
 /// that `val` matches `tpe`.
 pub fn write_value(w: &mut VlqWriter, tpe: &SigmaType, val: &SigmaValue) -> Result<(), WriteError> {
+    write_value_versioned(w, tpe, val, 3)
+}
+
+/// Write value data under the ambient ErgoTree serialization version, as
+/// sigma-state's `CoreDataSerializer` and `DataSerializer`.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/CoreDataSerializer.scala#L39-L91>
+pub fn write_value_versioned(
+    w: &mut VlqWriter,
+    tpe: &SigmaType,
+    val: &SigmaValue,
+    version: u8,
+) -> Result<(), WriteError> {
+    if (version as i8) < 3
+        && matches!(
+            tpe,
+            SigmaType::SOption(_) | SigmaType::SHeader | SigmaType::SUnsignedBigInt
+        )
+    {
+        return Err(WriteError::InvalidData(format!(
+            "{tpe:?} value requires ErgoTree version >= 3"
+        )));
+    }
     match (tpe, val) {
         (SigmaType::SUnit, SigmaValue::Unit) => {}
         (SigmaType::SFunc { .. }, _) => {
@@ -287,11 +538,24 @@ pub fn write_value(w: &mut VlqWriter, tpe: &SigmaType, val: &SigmaValue) -> Resu
         (SigmaType::SBox, SigmaValue::OpaqueBoxBytes(bytes)) => {
             w.put_bytes(bytes);
         }
+        (SigmaType::SBox, SigmaValue::CanonicalBoxBytes { written, .. }) => {
+            let WrittenBox {
+                canonical_bytes,
+                legacy_bytes,
+            } = &**written;
+            let bytes = if (version as i8) < 3 {
+                legacy_bytes.as_ref().unwrap_or(canonical_bytes)
+            } else {
+                canonical_bytes
+            };
+            w.put_bytes(bytes.as_ref().map_err(Clone::clone)?);
+        }
         // SHeader: full block-header data format (Scala DataSerializer ->
         // ErgoHeader.sigmaSerializer). The v3+ gate is enforced by the
-        // evaluator before this point.
-        (SigmaType::SHeader, SigmaValue::Header(h)) => {
-            crate::header::write_header(w, h)?;
+        // evaluator before this point. A v1 PoW distance of zero is written as
+        // an empty field here, where the node's header codec writes `0x00`.
+        (SigmaType::SHeader, SigmaValue::Header(h, ..)) => {
+            crate::header::write_sigma_header(w, h)?;
         }
         (SigmaType::SString, SigmaValue::Str(s)) => {
             w.put_u32(s.len() as u32);
@@ -338,13 +602,13 @@ pub fn write_value(w: &mut VlqWriter, tpe: &SigmaType, val: &SigmaValue) -> Resu
             write_sigma_boolean(w, sb)?;
         }
         (SigmaType::SAvlTree, SigmaValue::AvlTree(avl)) => {
-            write_avl_tree(w, avl);
+            write_avl_tree(w, avl)?;
         }
         (SigmaType::SColl(elem_type), SigmaValue::Coll(coll)) => {
-            write_coll(w, elem_type, coll)?;
+            write_coll(w, elem_type, coll, version)?;
         }
         (SigmaType::SOption(elem_type), SigmaValue::Opt(opt)) => {
-            write_option(w, elem_type, opt)?;
+            write_option(w, elem_type, opt, version)?;
         }
         (SigmaType::STuple(elem_types), SigmaValue::Tuple(vals)) => {
             if elem_types.len() != vals.len() {
@@ -354,8 +618,15 @@ pub fn write_value(w: &mut VlqWriter, tpe: &SigmaType, val: &SigmaValue) -> Resu
                     vals.len()
                 )));
             }
+            // An item without data writes nothing.
+            if let Some(stored) = vals.stored_at(elem_types) {
+                for (t, v) in stored {
+                    write_value_versioned(w, t, v, version)?;
+                }
+                return Ok(());
+            }
             for (t, v) in elem_types.iter().zip(vals.iter()) {
-                write_value(w, t, v)?;
+                write_value_versioned(w, t, v, version)?;
             }
         }
         _ => {
@@ -379,6 +650,27 @@ pub fn read_value(r: &mut VlqReader, tpe: &SigmaType) -> Result<SigmaValue, Read
 /// (Coll/Option/Tuple elements) recurse at `depth + 1`, mirroring Scala's
 /// per-nested-value level increment.
 pub(crate) fn read_value_at_depth(
+    r: &mut VlqReader,
+    tpe: &SigmaType,
+    depth: usize,
+) -> Result<SigmaValue, ReadError> {
+    // DataSerializer increments the same reader level as ValueSerializer.
+    // This includes primitive values and every composite-value child.
+    if r.depth_floor().saturating_add(depth) >= crate::opcode::MAX_EXPR_DEPTH {
+        return Err(ReadError::DepthLimitExceeded {
+            max: crate::opcode::MAX_EXPR_DEPTH,
+        });
+    }
+    // `CoreDataSerializer.deserialize` (and `DataSerializer`'s `SBox` /
+    // `SHeader` arm, which replaces it) holds one reader level for the value
+    // and gives it back only when the value reads.
+    r.enter_level();
+    let value = read_value_in_frame(r, tpe, depth)?;
+    r.exit_level();
+    Ok(value)
+}
+
+fn read_value_in_frame(
     r: &mut VlqReader,
     tpe: &SigmaType,
     depth: usize,
@@ -411,8 +703,8 @@ pub(crate) fn read_value_at_depth(
         SigmaType::SGroupElement => Ok(SigmaValue::GroupElement(read_group_element(r)?)),
         SigmaType::SSigmaProp => {
             // Continue the shared depth budget into the SigmaBoolean tree.
-            let sb = read_sigma_boolean_at_depth(r, depth)?;
-            Ok(SigmaValue::SigmaProp(sb))
+            let sb = read_sigma_boolean_at_depth(r, depth + 1)?;
+            Ok(SigmaValue::SigmaProp(sb.into()))
         }
         SigmaType::SAvlTree => {
             let avl = read_avl_tree(r)?;
@@ -423,24 +715,53 @@ pub(crate) fn read_value_at_depth(
             Ok(SigmaValue::Coll(coll))
         }
         SigmaType::SOption(elem_type) => {
+            // Inside a pre-v3 tree `CoreDataSerializer` has no `SOption` case
+            // (`CoreDataSerializer.scala:140`): its fallback runs
+            // `CheckSerializableTypeCode` on code 36, a `ValidationException`
+            // (rule 1009) thrown before the option's tag or content is read.
+            if r.ergo_tree_version().is_some_and(|v| v < 3) {
+                return Err(ReadError::SigmaValidation {
+                    rule_id: 1009,
+                    args: vec![36],
+                    message: "SOption value requires ErgoTree version >= 3".into(),
+                });
+            }
             let opt = read_option(r, elem_type, depth)?;
             Ok(SigmaValue::Opt(opt))
         }
-        SigmaType::STuple(elem_types) => {
-            let mut vals = Vec::with_capacity(elem_types.len());
-            for t in elem_types {
-                vals.push(read_value_at_depth(r, t, depth + 1)?);
+        SigmaType::STuple(elem_types) if elem_types.has_dataless_items() => {
+            // An item without data reads no bytes and only takes and gives
+            // back a reader level for each level of its type. Leave those out
+            // unless one would pass the level limit, which the item by item
+            // read below reports where the reference does.
+            let deepest = elem_types
+                .iter()
+                .filter(|t| t.carries_no_data())
+                .map(SigmaType::depth)
+                .max()
+                .unwrap_or(0);
+            let levels = r
+                .depth_floor()
+                .saturating_add(depth)
+                .saturating_add(deepest as usize);
+            if levels >= crate::opcode::MAX_EXPR_DEPTH {
+                return read_tuple_item_by_item(r, elem_types, depth);
             }
-            Ok(SigmaValue::Tuple(vals))
+            let stored = elem_types.items_with_data();
+            let mut vals = Vec::with_capacity(stored.len());
+            for i in stored {
+                vals.push(read_value_at_depth(r, &elem_types[*i as usize], depth + 1)?);
+            }
+            Ok(SigmaValue::Tuple(TupleValues::compact(elem_types, vals)))
         }
+        SigmaType::STuple(elem_types) => read_tuple_item_by_item(r, elem_types, depth),
         SigmaType::SUnit => Ok(SigmaValue::Unit),
         SigmaType::SString => {
+            // `getUIntExact`, then `getBytes(size)` (CoreDataSerializer.scala:
+            // 104-110): no length cap of its own. A read that begins inside the
+            // position limit reads the whole string; a string longer than the
+            // input fails the reader's `require` (hard).
             let len = r.get_u32_exact()? as usize;
-            if len > 4096 {
-                return Err(ReadError::InvalidData(format!(
-                    "SString value too long: {len}"
-                )));
-            }
             let bytes = r.get_bytes(len)?;
             // Scala CoreDataSerializer.scala:104-110 decodes SString values
             // with `new String(bytes, UTF_8)` (lossy). The decoded value is
@@ -454,7 +775,10 @@ pub(crate) fn read_value_at_depth(
             let v = read_unsigned_bigint_value(r)?;
             Ok(SigmaValue::BigInt(v))
         }
-        SigmaType::SBox => read_opaque_box(r),
+        // Carry the shared budget into the box's script: Scala's reader level
+        // does not reset when `DataSerializer` parses an SBox, so a box<->tree
+        // nesting chain is bounded by MaxTreeDepth there and must be here too.
+        SigmaType::SBox => read_opaque_box(r, depth),
         // SHeader: full block-header data format (Scala DataSerializer ->
         // ErgoHeader.sigmaSerializer.parse). This decoder is version-agnostic;
         // the v3+ (isV3OrLaterErgoTreeVersion) gate is applied by the callers
@@ -471,24 +795,83 @@ pub(crate) fn read_value_at_depth(
         // never wrapped. SANTA wire/v6
         // `ErgoTree.sheader_constant_v3_malformed_pk_reject`: the JVM rejects
         // a v3 SHeader constant whose pk carries an invalid SEC1 prefix; we
-        // accepted while this surfaced as a wrap-able InvalidData.
-        SigmaType::SHeader => crate::header::read_header(r)
-            .map(|h| SigmaValue::Header(Box::new(h)))
-            .map_err(|e| ReadError::HardReject(format!("SHeader value: {e}"))),
-        SigmaType::SFunc { .. } => Err(ReadError::InvalidData(
-            "SFunc value deserialization is not supported".into(),
+        // accepted while this surfaced as a wrap-able InvalidData. The same
+        // holds for a v1 PoW distance at or above 2^255: sigma-state's
+        // `toSignedBigIntValueExact` throws an ArithmeticException, which no
+        // catch on the tree path covers either.
+        SigmaType::SHeader => {
+            // Inside a pre-v3 tree `DataSerializer`'s `SHeader` case is gated
+            // off (`DataSerializer.scala:39`) and the fallback's
+            // `CheckSerializableTypeCode` passes code 104, so it throws a
+            // `SerializerException` before the header is read: a hard reject.
+            if r.ergo_tree_version().is_some_and(|v| v < 3) {
+                return Err(ReadError::HardReject(
+                    "SHeader value requires ErgoTree version >= 3 (Scala SerializerException)"
+                        .into(),
+                ));
+            }
+            let start = r.position();
+            let h = crate::header::read_sigma_header(r)
+                .map_err(|e| ReadError::HardReject(format!("SHeader value: {e}")))?;
+            let end = r.position();
+            // Scala `ErgoHeader.sigmaSerializer.parse` captures the exact input
+            // slice as `_bytes` and derives `serializedId = Blake2b256(bytes)`
+            // (`ErgoHeader.scala:132-140,167-180`); `CHeader.equals`/`hashCode`
+            // are id-based. Hash the retained slice, not a re-serialization —
+            // the two differ whenever a non-canonical field encoding
+            // canonicalizes on write (e.g. a `0x00`-lead identity pk with
+            // garbage trailing bytes). The slice is kept as well, as Scala
+            // keeps it as `ErgoHeader.bytes`.
+            let slice = r.data_slice(start, end);
+            let id = *ergo_primitives::digest::blake2b256(slice).as_bytes();
+            Ok(SigmaValue::Header(
+                Box::new(h),
+                id.into(),
+                Some(slice.into()),
+            ))
+        }
+        SigmaType::SFunc { .. } => Err(ReadError::SigmaValidation {
+            rule_id: 1009,
+            args: vec![112],
+            message: "SFunc value deserialization is not supported".into(),
+        }),
+        SigmaType::NoType => Err(ReadError::InvalidData(
+            "NoType has no data representation".into(),
         )),
         SigmaType::SReserved10 | SigmaType::SReserved11 => Err(ReadError::InvalidData(format!(
             "reserved type value deserialization not supported: {tpe:?}"
         ))),
+        // `CoreDataSerializer.deserialize`'s fallback (`CoreDataSerializer.scala:
+        // 144-146`) runs `CheckSerializableTypeCode`, which passes every code up
+        // to `LastDataType` (111), and then throws a `SerializerException`
+        // ("Not defined DataSerializer"). These codes (97..=106) pass the rule,
+        // so the refusal is hard: a size-delimited tree does not degrade on it.
+        // `SFunc` (112) fails the rule itself, a `ValidationException`, above.
         SigmaType::SAny
         | SigmaType::SContext
         | SigmaType::SPreHeader
         | SigmaType::SGlobal
-        | SigmaType::STypeVar(_) => Err(ReadError::InvalidData(format!(
-            "value deserialization not supported for {tpe:?}"
+        | SigmaType::STypeVar(_) => Err(ReadError::HardReject(format!(
+            "Not defined DataSerializer for type {tpe:?} (Scala SerializerException)"
         ))),
     }
+}
+
+fn read_tuple_item_by_item(
+    r: &mut VlqReader,
+    elem_types: &[SigmaType],
+    depth: usize,
+) -> Result<SigmaValue, ReadError> {
+    let mut vals = Vec::with_capacity(elem_types.len());
+    for t in elem_types {
+        vals.push(read_value_at_depth(r, t, depth + 1)?);
+    }
+    Ok(SigmaValue::Tuple(vals.into()))
+}
+
+/// Decode a standalone SigmaBoolean with the reference recursion bound.
+pub fn read_sigma_boolean(r: &mut VlqReader) -> Result<SigmaBoolean, ReadError> {
+    read_sigma_boolean_at_depth(r, 0)
 }
 
 #[cfg(test)]
@@ -578,8 +961,8 @@ mod tests {
 
     #[test]
     fn roundtrip_tuple_int_long() {
-        let tpe = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
-        let val = SigmaValue::Tuple(vec![SigmaValue::Int(42), SigmaValue::Long(-1)]);
+        let tpe = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]);
+        let val = SigmaValue::Tuple(vec![SigmaValue::Int(42), SigmaValue::Long(-1)].into());
         roundtrip_value(&tpe, &val);
     }
 
@@ -589,8 +972,8 @@ mod tests {
         // bare `zip` would silently truncate to the shorter side and
         // emit a malformed 2-element encoding; the arity guard must
         // reject it, and reject it before writing any bytes.
-        let tpe = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SByte]);
-        let val = SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(2)]);
+        let tpe = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SByte]);
+        let val = SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(2)].into());
         let mut w = VlqWriter::new();
         let err = write_value(&mut w, &tpe, &val).unwrap_err();
         assert!(
@@ -612,7 +995,7 @@ mod tests {
 
     #[test]
     fn constant_roundtrip_coll_byte() {
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SByte));
+        let tpe = SigmaType::coll(SigmaType::SByte);
         let val = SigmaValue::Coll(CollValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
         roundtrip_constant(&tpe, &val);
     }
@@ -620,21 +1003,21 @@ mod tests {
     #[test]
     fn constant_roundtrip_sigma_prop() {
         let tpe = SigmaType::SSigmaProp;
-        let val = SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(fake_ge(0x55)));
+        let val = SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(fake_ge(0x55)).into());
         roundtrip_constant(&tpe, &val);
     }
 
     #[test]
     fn constant_roundtrip_option_long() {
-        let tpe = SigmaType::SOption(Box::new(SigmaType::SLong));
+        let tpe = SigmaType::option(SigmaType::SLong);
         let val = SigmaValue::Opt(Some(Box::new(SigmaValue::Long(i64::MAX))));
         roundtrip_constant(&tpe, &val);
     }
 
     #[test]
     fn constant_roundtrip_tuple() {
-        let tpe = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
-        let val = SigmaValue::Tuple(vec![SigmaValue::Int(-1), SigmaValue::Long(999)]);
+        let tpe = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]);
+        let val = SigmaValue::Tuple(vec![SigmaValue::Int(-1), SigmaValue::Long(999)].into());
         roundtrip_constant(&tpe, &val);
     }
 
@@ -661,7 +1044,7 @@ mod tests {
 
     #[test]
     fn constant_roundtrip_coll_boolean() {
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SBoolean));
+        let tpe = SigmaType::coll(SigmaType::SBoolean);
         let val = SigmaValue::Coll(CollValue::BoolBits(vec![true, false, true]));
         roundtrip_constant(&tpe, &val);
     }
@@ -714,5 +1097,93 @@ mod tests {
         let mut w = VlqWriter::new();
         write_value(&mut w, &SigmaType::SByte, &SigmaValue::Byte(-1)).unwrap();
         assert_eq!(w.result(), [0xFF]); // -1 as u8
+    }
+
+    /// An `SHeader` value keeps the exact slice it was read from (Scala's
+    /// `ErgoHeader.bytes`), alone and as a `Coll[Header]` item, and its id is
+    /// that slice's Blake2b256. The write is unchanged: it emits the fields in
+    /// sigma-state's form, so a v1 `d` received as `01 00` (zero in one byte)
+    /// or with a leading zero byte comes back canonical.
+    #[test]
+    fn sheader_value_keeps_its_received_slice() {
+        use crate::autolykos::AutolykosSolution;
+        use crate::header::Header;
+        use ergo_primitives::digest::{blake2b256, ADDigest, Digest32, ModifierId};
+
+        let header = |d: Vec<u8>| Header {
+            version: 1,
+            parent_id: ModifierId::from_bytes([0x01; 32]),
+            ad_proofs_root: Digest32::from_bytes([0x02; 32]),
+            transactions_root: Digest32::from_bytes([0x03; 32]),
+            state_root: ADDigest::from_bytes([0x04; 33]),
+            timestamp: 1_672_531_200_000,
+            extension_root: Digest32::from_bytes([0x05; 32]),
+            n_bits: 0x1a01_7660,
+            height: 100_000,
+            votes: [0, 0, 0],
+            unparsed_bytes: Vec::new(),
+            solution: AutolykosSolution::V1 {
+                pk: GroupElement::from_bytes(SECP256K1_GENERATOR),
+                w: GroupElement::from_bytes(SECP256K1_GENERATOR),
+                nonce: [0xBB; 8],
+                d,
+            },
+        };
+        let write = |h: &Header| {
+            let mut w = VlqWriter::new();
+            write_value(
+                &mut w,
+                &SigmaType::SHeader,
+                &SigmaValue::Header(Box::new(h.clone()), ([0; 32]).into(), None),
+            )
+            .unwrap();
+            w.result()
+        };
+        // Everything up to the d length byte, then the received d.
+        let with_d = |canonical: &[u8], d_len: usize, received_d: &[u8]| {
+            let mut bytes = canonical[..canonical.len() - 1 - d_len].to_vec();
+            bytes.push(received_d.len() as u8);
+            bytes.extend_from_slice(received_d);
+            bytes
+        };
+        let max = [&[0x7f][..], &[0xff; 31]].concat();
+        let zero = write(&header(Vec::new()));
+        let top = write(&header(max.clone()));
+        let cases = [
+            (zero.clone(), zero.clone()),
+            (with_d(&zero, 0, &[0x00]), zero.clone()),
+            (with_d(&top, 32, &[&[0x00][..], &max].concat()), top.clone()),
+        ];
+        for (received, canonical) in &cases {
+            let mut r = VlqReader::new(received);
+            let value = read_value(&mut r, &SigmaType::SHeader).unwrap();
+            assert!(r.is_empty());
+            let SigmaValue::Header(_, id, Some(slice)) = &value else {
+                panic!("expected a header with its slice, got {value:?}");
+            };
+            assert_eq!(&slice[..], &received[..]);
+            assert_eq!(*id, (*blake2b256(received).as_bytes()).into());
+            let mut w = VlqWriter::new();
+            write_value(&mut w, &SigmaType::SHeader, &value).unwrap();
+            assert_eq!(&w.result(), canonical);
+        }
+
+        let mut coll = vec![cases.len() as u8];
+        for (received, _) in &cases {
+            coll.extend_from_slice(received);
+        }
+        let mut r = VlqReader::new(&coll);
+        let value = read_value(&mut r, &SigmaType::coll(SigmaType::SHeader)).unwrap();
+        assert!(r.is_empty());
+        let SigmaValue::Coll(CollValue::Values(items)) = value else {
+            panic!("expected a Coll of values, got {value:?}");
+        };
+        assert_eq!(items.len(), cases.len());
+        for (item, (received, _)) in items.iter().zip(&cases) {
+            let SigmaValue::Header(_, _, Some(slice)) = item else {
+                panic!("expected a header with its slice, got {item:?}");
+            };
+            assert_eq!(&slice[..], &received[..]);
+        }
     }
 }

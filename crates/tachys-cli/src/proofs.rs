@@ -44,8 +44,8 @@ pub(crate) fn boxes(args: &[String]) -> crate::out::Ended {
     let mut cost = RestCost::default();
 
     // which boxes
-    let ids: Vec<String> = if !ids_arg.is_empty() {
-        ids_arg.split(',').map(|s| s.trim().to_string()).collect()
+    let mut ids: Vec<String> = if !ids_arg.is_empty() {
+        crate::wallet::ids_given(&ids_arg)
     } else {
         cost.sent += address.len();
         cost.requests += 1;
@@ -87,6 +87,8 @@ pub(crate) fn boxes(args: &[String]) -> crate::out::Ended {
         );
         ids
     };
+    // a box named twice, by a person or by a node's list, is proven and counted once
+    crate::wallet::one_spelling(&mut ids);
     if ids.is_empty() {
         say!("no boxes to prove");
         return Ok(());
@@ -212,7 +214,7 @@ pub(crate) fn packed_tree(proof: &[u8]) -> Option<(usize, usize)> {
 /// names (its last byte is the tree's height), is no proof. The direction bits that follow the tree are read without
 /// a bound as well; each lookup reads at most one per level, so zero bytes enough for every lookup are added at the
 /// end. That gives a node nothing it could not have sent itself. The `catch_unwind` stays, for whatever the walk does
-/// not foresee; where the build aborts on panic (the phone profile) it stops nothing.
+/// not foresee (every build unwinds on a panic, the phone's too: `Cargo.toml`).
 pub(crate) fn lookup_all(
     root: &[u8],
     proof: &[u8],
@@ -763,25 +765,40 @@ pub(crate) fn included(args: &[String]) -> crate::out::Ended {
     }
 }
 
+/// What a check of a carried payment found against it, beside the words for it.
+pub(crate) enum Against {
+    /// Nothing either way: the proof could not be had.
+    Nothing,
+    /// One of the boxes it makes exists: it is in the chain already.
+    OnChain,
+    /// A coin it spends (then its id) or reads is not an unspent box.
+    CoinGone(Option<String>),
+    /// Its coins are all there, and this wallet could not read one of them, or could not make the payment's
+    /// spending proofs check. That may be the payment's fault. It may as well be this wallet's: the signing library
+    /// does not read and run everything a node does, and a script may hold now and not later, or later and not now.
+    /// Nothing here says the payment can never be valid.
+    NotChecked,
+}
+
 /// What a carrier can check about someone else's payment once it is online: the inputs exist and
 /// are unspent (box proof against the agreed chain), and the spending proofs verify against them.
 /// Returns the height the inputs were proven at, or the reason to refuse.
-/// An `Err` carries whether the refusal is for good (`true`: the payment can be dropped) or may pass (`false`: a
-/// network failure, or something seen only in a block above `agreed`, which settles nothing).
+/// An `Err` carries the words, whether what was seen is settled (`true`) or may yet change (`false`: a network
+/// failure, or something seen only in a block above `agreed`, which settles nothing), and what was found against the
+/// payment. Only `Against` says whether it can be dropped, and `NotChecked` never does.
 pub(crate) fn check_parcel(
     peer: &str,
     chain: &mut Vec<Header>,
     agreed: u32,
     tx: &ergo_lib::chain::transaction::Transaction,
-) -> Result<u32, (String, bool, bool, Option<String>)> {
+) -> Result<u32, (String, bool, Against)> {
     use ergotree_ir::chain::ergo_box::ErgoBox;
     use ergotree_ir::serialization::SigmaSerializable;
     if chain.len() < 10 {
         return Err((
             "the carrier has no agreed chain; run `tachys tips` first".into(),
             false,
-            false,
-            None,
+            Against::Nothing,
         ));
     }
     let inputs: Vec<String> = tx.inputs.iter().map(|i| String::from(i.box_id)).collect();
@@ -800,7 +817,7 @@ pub(crate) fn check_parcel(
     ids.extend(outputs.clone());
     let mut cost = RestCost::default();
     let (height, found) =
-        prove_p2p(peer, chain, &ids, &mut cost).map_err(|e| (e, false, false, None))?;
+        prove_p2p(peer, chain, &ids, &mut cost).map_err(|e| (e, false, Against::Nothing))?;
     let settled = height <= agreed;
     let (fi, rest) = found.split_at(inputs.len());
     let (fd, fo) = rest.split_at(data.len());
@@ -808,8 +825,7 @@ pub(crate) fn check_parcel(
         return Err((
             format!("already on chain (an output exists at height {height})"),
             settled,
-            true,
-            None,
+            Against::OnChain,
         ));
     }
     if let Some(i) = fi.iter().position(|b| b.is_none()) {
@@ -819,16 +835,14 @@ pub(crate) fn check_parcel(
                 &inputs[i][..16]
             ),
             settled,
-            false,
-            Some(inputs[i].clone()),
+            Against::CoinGone(Some(inputs[i].clone())),
         ));
     }
     if fd.iter().any(|b| b.is_none()) {
         return Err((
             "a data input is not an unspent box".into(),
             settled,
-            false,
-            None,
+            Against::CoinGone(None),
         ));
     }
     let parse = |v: &[Option<Vec<u8>>]| -> Result<Vec<ErgoBox>, String> {
@@ -840,10 +854,10 @@ pub(crate) fn check_parcel(
             .collect()
     };
     let (boxes, dboxes) = (
-        parse(fi).map_err(|e| (e, true, false, None))?,
-        parse(fd).map_err(|e| (e, true, false, None))?,
+        parse(fi).map_err(|e| (e, settled, Against::NotChecked))?,
+        parse(fd).map_err(|e| (e, settled, Against::NotChecked))?,
     );
-    verifies(tx, boxes, dboxes, chain).map_err(|e| (e, true, false, None))?;
+    verifies(tx, boxes, dboxes, chain).map_err(|e| (e, settled, Against::NotChecked))?;
     Ok(height)
 }
 

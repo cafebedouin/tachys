@@ -504,6 +504,190 @@ fn a_payment_after_one_given_up_spends_one_of_its_coins() {
 }
 
 #[test]
+fn a_box_id_has_one_spelling_however_it_was_given() {
+    let id = "ab".repeat(32);
+    assert_eq!(as_box_id(&id), Some(id.clone()));
+    assert_eq!(as_box_id(&"AB".repeat(32)), Some(id.clone()));
+    assert_eq!(as_box_id(&"aB".repeat(32)), Some(id.clone()));
+    // not an id: too short, too long, not hex
+    for not in ["", &"ab".repeat(31), &"ab".repeat(33), &"zz".repeat(32)] {
+        assert_eq!(as_box_id(not), None, "{not:?}");
+    }
+    // a list as a node or a payer may give it: each box once, in the order they came, and what is not an id left
+    // for the proof to refuse by name
+    let other = "01".repeat(32);
+    let mut ids = vec![
+        "AB".repeat(32),
+        other.clone(),
+        id.clone(),
+        "not an id".to_string(),
+        "aB".repeat(32),
+        other.to_uppercase(),
+    ];
+    one_spelling(&mut ids);
+    assert_eq!(ids, [id, other, "not an id".to_string()]);
+}
+
+#[test]
+fn a_box_named_twice_or_again_in_capitals_on_a_command_line_is_one_box() {
+    let (a, b) = ("ab".repeat(32), "01".repeat(32));
+    let given = format!("{a}, {}, {b},{a},,{}", a.to_uppercase(), b.to_uppercase());
+    assert_eq!(settle::ids_given(&given), [a, b]);
+    assert!(settle::ids_given("").is_empty());
+}
+
+#[test]
+fn a_page_of_a_nodes_list_is_as_long_as_the_node_made_it_whatever_is_left_out_of_it() {
+    let id = "ab".repeat(32);
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&format!(
+        r#"[{{"boxId":"{}"}},{{"boxId":"not an id"}},{{"other":1}}]"#,
+        id.to_uppercase()
+    ))
+    .unwrap();
+    assert_eq!(settle::page_ids(&entries), (vec![id], 3));
+}
+
+#[test]
+fn nothing_is_paid_while_a_payment_given_up_has_its_only_coins_in_one_that_still_waits() {
+    use crate::walletfile::Pending;
+    let done = |tx: &str, result: &str, inputs: &[&str]| Done {
+        tx: tx.into(),
+        watch: String::new(),
+        inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        result: result.into(),
+        seen_at: 0,
+        other: Default::default(),
+    };
+    let waiting = |inputs: &[&str]| Pending {
+        inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        ..Default::default()
+    };
+    let coin = |i: u16| {
+        ErgoBox::from_box_candidate(
+            &ErgoBoxCandidateBuilder::new(
+                BoxValue::try_from(ERG).unwrap(),
+                address(0).script().unwrap(),
+                1,
+            )
+            .build()
+            .unwrap(),
+            TxId::zero(),
+            i,
+        )
+        .unwrap()
+    };
+    let (a, b) = (coin(1), coin(2));
+    let (ia, ib) = (String::from(a.box_id()), String::from(b.box_id()));
+    let given_up = [done("aa", "not included", &[&ia])];
+    // its coin is one the wallet can spend: the next payment spends it, and the rule is the old one
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&given_up, &[], std::slice::from_ref(&a)),
+        None
+    );
+    // its coin is gone and nothing waits on it: it was spent in the chain, and the payment given up is dead
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&given_up, &[waiting(&[&ib])], std::slice::from_ref(&b)),
+        None
+    );
+    // its coin is held by a payment that still waits: it can confirm yet, and a payment from `b` would not stop it
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&given_up, &[waiting(&[&ia])], std::slice::from_ref(&b)),
+        Some("aa")
+    );
+    // one of two coins still to hand: the next payment spends that one, so it is not refused
+    let two = [done("bb", "not included", &[&ia, &ib])];
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&two, &[waiting(&[&ia])], std::slice::from_ref(&b)),
+        None
+    );
+    // a payment that confirmed or lost its coins is no concern, whatever waits
+    for settled in ["confirmed", "coins spent"] {
+        assert_eq!(
+            given_up_behind_a_waiting_payment(
+                &[done("cc", settled, &[&ia])],
+                &[waiting(&[&ia])],
+                &[]
+            ),
+            None
+        );
+    }
+}
+
+#[test]
+fn a_payment_after_two_given_up_spends_a_coin_of_each() {
+    let st = state("released-two");
+    let (me, payee) = (address(0), text(&address(1)));
+    let path = format!("{st}/wallet.json");
+    let mut w = crate::walletfile::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let first = w.boxes.keys().next().unwrap().clone();
+    // as new as the wallet's first box: a box made long ago is spent by every payment anyway, to renew it
+    let new = ErgoBox::sigma_parse_bytes(&crate::util::unhex(&w.boxes[&first].bytes).unwrap())
+        .unwrap()
+        .creation_height;
+    let made = |erg: u64, i: u16, height: u32| {
+        ErgoBox::from_box_candidate(
+            &ErgoBoxCandidateBuilder::new(
+                BoxValue::try_from(erg * ERG).unwrap(),
+                me.script().unwrap(),
+                height,
+            )
+            .build()
+            .unwrap(),
+            TxId::zero(),
+            i,
+        )
+        .unwrap()
+    };
+    // a large box that box selection takes alone (the greatest id goes first), and a small one below it
+    let big = (1u16..)
+        .map(|i| made(50, i, 1))
+        .find(|b| String::from(b.box_id()) > first)
+        .unwrap();
+    let second = (1u16..)
+        .map(|i| made(5, i, new))
+        .find(|b| String::from(b.box_id()) < String::from(big.box_id()))
+        .unwrap();
+    for b in [&big, &second] {
+        w.boxes.insert(
+            String::from(b.box_id()),
+            TrackedBox {
+                value: *b.value.as_u64(),
+                confirmed_at: Some(1),
+                bytes: hex(&b.sigma_serialize_bytes().unwrap()),
+                ..Default::default()
+            },
+        );
+    }
+    // two earlier payments, each of one coin, each never included and given up: both are still out there and valid
+    for (tx, coin) in [("aa", first.clone()), ("bb", String::from(second.box_id()))] {
+        w.done.push(Done {
+            tx: tx.repeat(32),
+            inputs: vec![coin],
+            result: "not included".into(),
+            ..Default::default()
+        });
+    }
+    std::fs::write(&path, crate::walletfile::text(&w).unwrap()).unwrap();
+    run(&st, &["send", "--to", &payee, "--nanoerg", "1000000000"]).unwrap();
+    let tx = signed(&st).unwrap();
+    let ins: Vec<String> = tx.inputs.iter().map(|i| String::from(i.box_id)).collect();
+    // a coin of each: with a coin of one only (as it was until finding 80), the other could still confirm beside this
+    assert!(
+        ins.contains(&first) && ins.contains(&String::from(second.box_id())),
+        "a coin of each payment given up is spent: {ins:?}"
+    );
+    // and nothing is lost by it: what went in comes back, less the payment and the fee
+    let back: u64 = tx
+        .outputs
+        .iter()
+        .filter(|o| o.ergo_tree == me.script().unwrap())
+        .map(|o| *o.value.as_u64())
+        .sum();
+    assert_eq!(back, 65 * ERG - ERG - FEE);
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+#[test]
 fn a_box_only_one_node_has_shown_is_not_spent() {
     let st = state("seen");
     let path = format!("{st}/wallet.json");
@@ -790,14 +974,14 @@ fn a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_bac
         "the payment, then the old box"
     );
     let me = address(0).script().unwrap();
-    // given back as it was, in a box made now
+    // given back as it was, in a box made now (as a payment writes it: `made_height`)
     let back: Vec<_> = tx
         .outputs
         .iter()
         .filter(|o| o.ergo_tree == me && *o.value.as_u64() == ERG / 10)
         .collect();
     assert_eq!(back.len(), 1, "its own box of change");
-    assert_eq!(back[0].creation_height, now);
+    assert_eq!(back[0].creation_height, now - send::MADE_BEHIND);
     assert_eq!(
         back[0].tokens.as_ref().map(|t| t.as_vec().clone()),
         Some(vec![token(7, 5)])
@@ -812,6 +996,76 @@ fn a_payment_also_spends_the_boxes_near_storage_rent_and_gives_them_straight_bac
         "nothing more leaves"
     );
     let _ = std::fs::remove_dir_all(&st);
+}
+
+/// A node takes a payment only if none of its boxes claims a height above the node's next block, and a node knows a
+/// header before it has applied the block. Written at the newest header's height, a payment was refused as
+/// malformed by a node three blocks behind (the rig, 2026-12-31). Every box of it is written a few blocks under.
+#[test]
+fn a_payment_is_written_as_made_a_few_blocks_under_the_newest_header_so_a_node_behind_takes_it() {
+    let st = state("made-under");
+    let now = crate::network::checkpoint_header().height;
+    run(
+        &st,
+        &[
+            "send",
+            "--to",
+            &text(&address(1)),
+            "--nanoerg",
+            &ERG.to_string(),
+        ],
+    )
+    .unwrap();
+    let tx = signed(&st).unwrap();
+    assert_eq!(tx.outputs.len(), 3, "the payee's, the change and the fee");
+    for o in tx.outputs.iter() {
+        assert_eq!(o.creation_height, now - send::MADE_BEHIND);
+    }
+    let _ = std::fs::remove_dir_all(&st);
+}
+
+/// The chain refuses a box written as made before a coin it spends. A coin newer than the few blocks a payment
+/// steps back sets the height, for every box of the payment.
+#[test]
+fn a_payment_is_never_written_as_made_before_a_coin_it_spends() {
+    for (name, made) in [("made-coin-1", 1u32), ("made-coin-0", 0)] {
+        let st = state(name);
+        let now = crate::network::checkpoint_header().height;
+        let fresh = put_box(&st, 5 * ERG, now - made, &[], None);
+        // more than either box holds: both are spent
+        run(
+            &st,
+            &[
+                "send",
+                "--to",
+                &text(&address(1)),
+                "--nanoerg",
+                &(12 * ERG).to_string(),
+            ],
+        )
+        .unwrap();
+        let tx = signed(&st).unwrap();
+        assert!(tx.inputs.iter().any(|i| String::from(i.box_id) == fresh));
+        assert_eq!(tx.inputs.len(), 2);
+        for o in tx.outputs.iter() {
+            assert_eq!(o.creation_height, now - made, "a coin made {made} back");
+        }
+        let _ = std::fs::remove_dir_all(&st);
+    }
+}
+
+#[test]
+fn the_height_a_payment_is_written_at_is_under_the_newest_header_and_not_under_a_coin_spent() {
+    let b = send::MADE_BEHIND;
+    assert_eq!(send::made_height(1000, [900, 10].into_iter()), 1000 - b);
+    assert_eq!(send::made_height(1000, [900, 999].into_iter()), 999);
+    assert_eq!(send::made_height(1000, [1000 - b].into_iter()), 1000 - b);
+    assert_eq!(send::made_height(1000, std::iter::empty()), 1000 - b);
+    // a chain younger than the step back
+    assert_eq!(send::made_height(2, [1].into_iter()), 1);
+    assert_eq!(send::made_height(2, std::iter::empty()), 0);
+    // a coin that claims more than the newest header: the chain's rule is kept, and a node decides
+    assert_eq!(send::made_height(1000, [1003].into_iter()), 1003);
 }
 
 #[test]
@@ -861,7 +1115,7 @@ fn one_box_near_storage_rent_is_renewed_by_consolidating_and_a_fresh_one_is_not(
         .iter()
         .any(|o| o.ergo_tree == address(0).script().unwrap()
             && *o.value.as_u64() == 10 * ERG - FEE
-            && o.creation_height == now));
+            && o.creation_height == now - send::MADE_BEHIND));
     let _ = std::fs::remove_dir_all(&st);
 }
 

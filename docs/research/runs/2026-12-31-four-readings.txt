@@ -1,0 +1,296 @@
+Four outside readings of findings 78 and 79, what was run to check them, and the checks on the tree after the
+changes of finding 80. 2026-12-31. Run in a scratch checkout of the branch. Box and transaction ids cut short,
+addresses left out, scratch paths replaced.
+
+==== the readers (tools/api-seat and tools/outside-seat of the ergo_logic repository; the answers are kept outside
+this repository). One slice for all: the tracked tree less images and the vendored codec's test vectors, the two
+changes as one diff against main (9fe27d6), and the reference node's peer-protocol sources (ergoplatform/ergo
+v6.0.10, 24 files; scorex-util's serialization, 4 files).
+  SubQ, the codec beside the reference's source: 40 files, 295854 chars; model subq-savant-1.5; data-policy-sent {"store": false};
+    finish stop; elapsed-s 403.4; "prompt_tokens": 107190 "completion_tokens": 56579 (45919 of them reasoning)
+  SubQ, the whole of the wallet's Rust source and both changes: 74 files, 1062684 chars; model subq-savant-1.5;
+    data-policy-sent {"store": false}; finish stop; elapsed-s 654.4; "prompt_tokens": 366846 "completion_tokens": 114221
+    (100280 of them reasoning)
+  Gemini: agy 1.5.20, model asked for gemini-4-neon-high (the tool's own record of the run names gemini-4-neon,
+    gemini-4-hydrogen-tiered-high, gemini-3.5-flash-lite and gemini-4-neon-high); in the seat jail; 446 s
+  Grok: grok 1.0.92, model reported grok-4.7-build; web search off, sandbox read-only, in the seat jail; 28 turns
+  Claude with none of the project's context: claude 2.1.358, `claude -p --model opus --tools Read,Glob,Grep` started in
+    the slice; before it, asked what it had loaded: the user's global instructions and no project memory
+  The three were asked the same open question: what do you make of these changes, and what would you do to improve
+  the repository. SubQ was asked, first, to go through the codec against the reference message by message, and
+  second, for the changes, for other faults of the two findings' kinds, for what a wallet must never get wrong, and
+  for the repository as a whole.
+
+==== run to check what they said, before anything was changed
+
+paying again after two payments given up (wallet/send.rs as it was, the new test):
+  test wallet::tests::a_payment_after_two_given_up_spends_a_coin_of_each ... FAILED
+  a coin of each payment given up is spent: ["ccd8cb5dd30da3b6…", "47e66fbd672cf67c…"]
+  (two inputs: the large box and a coin of one of the two payments given up)
+
+a receipt in capitals for a box already held (ids kept as they were spelled, the new test):
+  test agent::tests::a_receipt_in_capitals_is_the_same_box_and_not_a_new_payment ... FAILED
+  a box shown before is not a new payment
+
+boxes held as constants inside boxes, read by ErgoBox::sigma_parse_bytes of the pinned library (9a59066) on a thread
+of the stack given, x86_64. "refused" is Err(DeserializeCallDepthExceeded(111)); "overflow" ended the process.
+  through registers:          read to 54 deep, refused from 55
+  through a script's constants: read to 99 deep and refused for its size (PositionLimitExceeded) at 100, for its depth from 109
+  release build, 1000 deep through a script's constants: 2048 KB refused, 1024 KB refused, 512 KB overflow, 256 KB overflow
+  release build, 1000 deep through registers:            512 KB refused, 256 KB overflow, 128 KB overflow
+  release build, 54 deep through registers (read):       1024 KB read, 512 KB read, 256 KB overflow
+  debug build, 1000 deep through a script's constants:   8192 KB refused, 4096 KB refused, 2048 KB overflow
+  debug build, 1000 deep through registers:              8192 KB refused, 4096 KB refused, 2048 KB overflow, 1024 KB overflow
+  the new test of it, with the 2 MB a runtime's worker had in place of WORKER_STACK, debug build:
+    thread '<unknown>' has overflowed its stack / fatal runtime error: stack overflow, aborting (SIGABRT)
+
+a seed phrase with wide spaces: unicodedata.normalize('NFKD', '\u3000') == ' ' (and the library normalises a phrase
+so before it makes the seed: ergo-lib, wallet/mnemonic.rs, `mnemonic_phrase.nfkd()`)
+
+==== fuzz, after the changes: cargo +nightly fuzz run peer_message corpus/peer_message CORPUS-ALREADY-GATHERED seeds/peer_message -- -max_total_time=600
+(the wallet's tests were building on the same machine for part of it)
+
+Done 10582215 runs in 601 second(s)
+nothing written to fuzz/artifacts/
+
+==== rig, after the changes: release build of the branch; peeryard rig.sh, ergo-6.0.8.jar (sha256 e1269f3c...) and
+rig/out/ergo-6.0.8-boxproof.jar (sha256 34c8527f...). One recipe at a time, nothing else running on the machine.
+light-wallet: PASS. store-forward: FAIL as first run, PASS as it is now (below). The other three were not run.
+
+==== light-wallet
+[rig] scratch: <scratch>/light-wallet
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+<peeryard>/rig/rig.sh: line 190: 390196 Killed                  ip netns exec "${NS[$n]}" bash -c "cd '${RT_CWD[$n]}' && exec '$JAVA_BIN' $JAVA_OPTS -Djava.io.tmpdir='$pdir/tmp' -jar '${NODE_JAR[$n]}' $NET_ARGS -c '$conf'" > "$plo
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/light-wallet/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8-boxproof.jar","B:ergo-6.0.8.jar"],"links":1})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=390360)
+[rig] A pid=390360 cpus_applied=0-11 gc=G1GC
+[rig] launched B (ns=ns_B ip=100.64.0.2 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8.jar pid=390425)
+[rig] B pid=390425 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] B REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <tachys>/rig/light-wallet.sh ===
+[tachys] waiting for A to reach height 20 and B to follow
+[tachys] A.h=20 B.h=17 SAME@17
+[tachys] checkpoint height 8, header version 3, peers 100.64.0.1:9021 100.64.0.2:9021 
+[tachys] 1. tip sync
+neighbour cost: 3 connections, 11 messages sent, 3.8 connection-seconds held (failures included), 4365 B received, 2.0 s wall
+  link from 100.64.0.1:9021: 3 header(s), 1658 B, 261 ms
+linked: 3 header(s) from height 8 up to the agreed chain, each with work above the floor and a step the difficulty rule allows (1658 B, 265 ms)
+verdict: Agreed
+tip: height 21 id 8d6a09f2f1d6b2fb… (3 s old)
+state root: 91e6607b3b27de2043408b373652f7c69386a9764683250e9d45d0e5c3b0b3e006
+[tachys] 2. payment from A's wallet, accepted by receipt over the peer protocol
+  tachys address: <address>
+  A paid 0.5 ERG, tx cea2a0b42039b4c3…
+  fee script taken from the node's payment: 1005040004000e3510020414... (208 hex chars)
+  receipt (box id): 2d7c309942e6e6b6…
+  node is 1 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+    2d7c309942e6e6b6…  500000000 nanoERG, seen unspent at 27, above the tip the peers agree on (26): one source, confirmations 0 (added)
+  address <address>
+  balance 0.500000000 ERG in 1 boxes, proven at height 27
+  cost: 2 requests, 36 B sent, 667 B received
+  note: height 27 is above the tip the peers agree on (26); the headers between came from this node alone
+[tachys] 3. the same request to the unpatched release node B
+  proof from p2p://100.64.0.2:9021: no box proof in time (does the peer carry the patch?)
+  NOT PROVEN by any node given
+[tachys] 4. how B treated the peer that sent the unknown message
+  B blacklisted peers: {"addresses":[]}
+  B log lines mentioning the message, a penalty or a ban:
+  after:   100.64.0.2:9021        ergoref 6.0.8 answered after 1757 ms, 443 B, 2 headers (2 pass), tip 28, announced 12 ids
+[tachys] 5. tachys pays 0.1 ERG back to A and finds its change
+  address <address>
+  balance 0.500000000 ERG in 1 boxes, proven at height 32
+  cost: 1 requests, 36 B sent, 400 B received
+  signed: tx f283aa8f33989db1… (1477 B as JSON), 1 inputs, 3 outputs
+  receipt for the payee (box ids to hand over): 40f75ccbeeac6104…
+  change we will look for ourselves: e4d8ad4afdf23e39…
+  broadcast via http://127.0.0.1:9052: accepted, "f283aa8f33989db1…"
+  payment f283aa8f33989db1…: confirmed at height 40 or before
+    e4d8ad4afdf23e39…  398900000 nanoERG, proven unspent at 40, confirmations 1 (added)
+  address <address>
+  balance 0.398900000 ERG in 1 boxes, proven at height 40
+  cost: 1 requests, 132 B sent, 1293 B received
+[tachys] verdict: PASS
+[rig] HEALTH A ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH B ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=2
+[rig] COSTS no recovery events
+[rig] === hook done (verdict: PASS) ===
+[rig] all nodes stopped
+exit 0
+
+what the nodes' own logs say of the wallet's handshakes (out/node_A.log, out/node_B.log):
+  node A: 18 lines "Got a Handshake from ConnectionId(... direction=Incoming)", none of a handshake that failed
+  node B: 7 such lines, none of a handshake that failed
+  (a node logs that it read a handshake, not what it read: the session id as a node reads it is not in these logs)
+and one penalty, in node B's log, after the recipe had looked for one:
+  04:22:38.314 ... ErgoMemPool - Processing mempool transaction: ErgoTransaction(id: f283aa8f33989db1…
+  04:22:38.327 ... ErgoNodeViewSynchronizer - Penalize peer ConnectedPeer(connection: ConnectionId(remote=/100.64.0.1:9021, local=/100.64.0.2:40282, direction=Outgoing) , remote version: Some(6.0.8)) for too costly transaction f283aa8f33989db1… (reason: {})
+  org.ergoplatform.validation.MalformedModifierError: Transaction outputs should have creationHeight not exceeding block height.  32 <= 30 is not true, output id: f283aa8f33989db1…
+  04:22:38.329 ... PeerManager - /100.64.0.1:9021 penalized, penalty: MisbehaviorPenalty
+  (f283aa8f… is the wallet's own payment of step 5, made on a proof at height 32 and passed on by node A to node B,
+  which was at 30. The rig makes a block every two seconds. The same two lines, cut off before the reason, are in
+  runs/2026-11-15-rig-after-review.txt at step 4, where only node A's own wallet had paid.)
+
+==== store-forward, as first run: the payment whose spending proof was broken was not sent, but was said to be
+"could not be checked here" and counted with neither the submitted nor the refused, and the recipe looks for
+"REFUSED before submission" and "0 submitted, 1 refused"
+  [badproof]   0b7a249f2071f64c… could not be checked here: spending proof or balance check failed: ReducedToFalse(...
+  [badproof] outbox done: 0 submitted, 0 refused
+[sf] FAIL: carrier did not refuse the badproof parcel
+[sf] FAIL: carrier submitted the badproof parcel
+[sf] verdict: FAIL
+
+==== store-forward, as it is now (the same payment refused in those words and counted so; set aside, not deleted)
+[rig] scratch: <scratch>/store-forward
+[rig] chain preset current: blockInterval=2s minerRewardDelay=10
+[rig] genesis state digest for minerRewardDelay=10 derived from a probe start: c01a142d004a917b…
+[rig] java: openjdk version "21.0.13.1" 2026-11-17 (java, opts: -Xmx512m)
+[rig] effective configuration: <scratch>/store-forward/out/effective.json ({"chain":"current","nodes":["A:ergo-6.0.8-boxproof.jar","T1:ergo-6.0.8-boxproof.jar","T2:ergo-6.0.8-boxproof.jar"],"links":3})
+[rig] launched A (ns=ns_A ip=100.64.0.1 p2p=9021 rest=9052 kind=jvm jar=ergo-6.0.8-boxproof.jar pid=396687)
+[rig] A pid=396687 cpus_applied=0-11 gc=G1GC
+[rig] A REST up
+[rig] bring-up: every link connected
+[rig] === handing off to hook: <tachys>/rig/store-forward.sh ===
+[sf] 1. online: the payer wallet is created, paid by the node's wallet, and proves its box
+  balance 0.500000000 ERG in 1 boxes, proven at height 29
+  cost: 1 requests, 36 B sent, 400 B received
+[sf] 2. the payer loses its connection to the node
+[rig] partition A<->T2 (100% loss)
+  payer -> node: verdict: NOT TRUSTED (no tip heard)
+[sf] 3. offline, the payer signs 0.1 ERG to the node's address and writes a parcel
+  signed: tx 6e1cb973d7bfd969… (1477 B as JSON), 1 inputs, 3 outputs
+  receipt for the payee (box ids to hand over): 77eb741766f3dc71…
+  change we will look for ourselves: cc1e2aebf7f8900b…
+  parcel written to <scratch>/store-forward/tachys/parcel.json (291 B of transaction); hand it to any wallet that can reach the network
+[sf] 4. the carrier wallet syncs, serves, and takes the parcel from the payer
+  handed to 10.9.21.1:9030: it acknowledged tx 6e1cb973d7bfd969… (2250 B)
+  carrier: tachys serve (devnet): 10 headers 22..31 on 10.9.21.1:9030 for 10 s
+  carrier: served: 1 connections, 1 sync pushes, 0 header requests (0 headers), 1 parcels taken, 0 proofs relayed, 0 reloads, 2216 B sent
+[sf] 4b. controls: a carrier must refuse bad parcels before anything reaches the node
+  handed to 10.9.21.1:9030: it acknowledged tx 6e1cb973d7bfd969… (675 B)
+  [badproof] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [badproof]   6e1cb973d7bfd969… REFUSED before submission: spending proof or balance check failed: ReducedToFalse(0, VerificationResult { result: false, cost: 0, diag: ReductionDiagnosticInfo { env: Env { store: {} }, pretty_prin
+  [badproof] outbox done: 0 submitted, 1 refused
+  handed to 10.9.21.1:9030: it acknowledged tx eb63b304920258aa… (675 B)
+  [badinput] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [badinput] node is 1 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+  [badinput]   eb63b304920258aa… could not be checked: input 5cad66175e074021 is not an unspent box at height 42; kept
+  [badinput] outbox done: 0 submitted, 0 refused
+  [badinput] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [badinput]   eb63b304920258aa… REFUSED before submission: input 5cad66175e074021 is not an unspent box at height 44; dropped
+  [badinput] outbox done: 0 submitted, 1 refused
+  node mempool holds the payment: no
+[sf] 5. the carrier submits what it carries to the node over the peer protocol
+  outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  node is 1 block(s) past the agreed tip; fetched those headers by id over the peer protocol (linked, work-checked)
+    6e1cb973d7bfd969… checked: inputs proven unspent at height 45, spending proofs verify
+    6e1cb973d7bfd969… delivered on request (2 messages sent, 1057 ms held)
+  outbox done: 1 submitted, 0 refused
+[sf] 6. the payment confirms
+  node's wallet sees tx 6e1cb973d7bfd969… with 2 confirmation(s)
+[sf] 6b. control: the same parcel handed over again after it confirmed is refused as already on chain
+  handed to 10.9.21.1:9030: it acknowledged tx 6e1cb973d7bfd969… (2250 B)
+  [replay] outbox: 1 payment(s) to submit to 10.9.20.1:9021
+  [replay]   6e1cb973d7bfd969… REFUSED before submission: already on chain (an output exists at height 52); dropped
+  [replay] outbox done: 0 submitted, 1 refused
+[sf] 7. the payer reconnects and finds its change without asking for it by address
+[rig] heal A<->T2
+  payment 6e1cb973d7bfd969…: confirmed at height 54 or before
+    cc1e2aebf7f8900b…  398900000 nanoERG, proven unspent at 54, confirmations 1 (added)
+  address <address>
+  balance 0.398900000 ERG in 1 boxes, proven at height 54
+  cost: 1 requests, 132 B sent, 1322 B received
+[sf] verdict: PASS
+[rig] HEALTH A ok launches=1 exits=0 oom=0 jvm_fatal=0 restart_lines=0
+[rig] HEALTH: OK nodes=1
+[rig] COSTS heal A-T2: censored endpoint_down
+[rig] === hook done (verdict: PASS) ===
+[rig] all nodes stopped
+exit 0
+
+the payment that was refused for its proof, afterwards: carrier-badproof/given-up/6e1cb973d7bfd969….json, mode 600
+
+==== the checks on the tree as it is now, on Rust 1.98.1 (which CI pins) and on 1.101.0 (this machine's since today)
+cargo test --workspace --locked --no-fail-fast -- --skip concurrent_readers_over_budget --skip read_frame_body_slow_trickle_beats_the_idle_deadline --skip read_frame_body_steady_slow_sender_survives_many_deadlines
+on 1.98.1:
+     Running unittests src/lib.rs (ergo_p2p)
+test result: ok. 367 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 8.85s
+     Running unittests src/lib.rs (ergo_primitives)
+test result: ok. 83 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running unittests src/lib.rs (ergo_ser)
+test result: ok. 627 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+     Running unittests src/lib.rs (tachys)
+test result: ok. 81 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.20s
+     Running unittests src/main.rs (tachys)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/cli.rs (cli)
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.34s
+     Running tests/forged_chain.rs (forged_chain)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.80s
+     Running tests/library.rs (library)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.03s
+     Running tests/refused_shapes.rs (refused_shapes)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+     Running tests/witness.rs (witness)
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 12.76s
+     Running unittests src/lib.rs (tachys_c)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/c.rs (c)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.28s
+     Running unittests src/lib.rs (tachys_net)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+     Running tests/decoders.rs (decoders)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+     Running tests/loopback.rs (loopback)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
+     Running tests/wire.rs (wire)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.13s
+     Running unittests src/lib.rs (tachys_verify)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/bound.rs (bound)
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.16s
+     Running tests/difficulty_port.rs (difficulty_port)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/evidence.rs (evidence)
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.21s
+     Running tests/heights.rs (heights)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+     Running tests/miller.rs (miller)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/miller_bridge.rs (miller_bridge)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.09s
+     Running tests/miller_compress.rs (miller_compress)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+     Running tests/miller_real_levels.rs (miller_real_levels)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.07s
+     Running tests/peers.rs (peers)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running tests/pow.rs (pow)
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 29.66s
+     Running tests/run.rs (run)
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/threshold.rs (threshold)
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/tip.rs (tip)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running tests/vectors.rs (vectors)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.23s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+in all, on 1.98.1: 1282 passed, 0 failed, 7 ignored
+in all, on 1.101.0: 1282 passed, 0 failed, 7 ignored
+
+cargo clippy --locked -p tachys -p tachys-verify -p tachys-net -p tachys-c --all-targets -- -D warnings: clean on both
+cargo fmt --check -p tachys -p tachys-verify -p tachys-net -p tachys-c: clean on both (rustfmt 1.9.0 and 1.12.0)
+cargo +1.89 check --locked -p tachys -p tachys-verify -p tachys-net -p tachys-c: Finished
+cargo build --locked --profile phone -p tachys -p tachys-c (1.101.0): Finished
+cargo audit: 1 allowed warning (chrono, RUSTSEC-2026-0543, unmaintained), as before

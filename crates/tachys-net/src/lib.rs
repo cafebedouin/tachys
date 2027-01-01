@@ -119,6 +119,16 @@ pub struct PeerProof {
     pub other_bytes: usize,
 }
 
+/// A session's id: random, as the reference node's is (`SessionIdPeerFeature`: `scala.util.Random.nextLong()`), and new
+/// for every connection. It was the clock in nanoseconds until finding 80, which told each peer this machine's time
+/// to the nanosecond. If the system gives no random bytes the id is nought: a node uses it only to know a connection
+/// to itself.
+fn session_id() -> i64 {
+    let mut id = [0u8; 8];
+    let _ = getrandom::getrandom(&mut id);
+    i64::from_be_bytes(id)
+}
+
 fn our_handshake() -> Handshake {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -134,7 +144,7 @@ fn our_handshake() -> Handshake {
                 .into_iter()
                 .chain(std::iter::once(PeerFeature::SessionId {
                     magic: magic(),
-                    session_id: now.as_nanos() as i64,
+                    session_id: session_id(),
                 }))
                 .collect(),
         },
@@ -459,10 +469,25 @@ pub async fn fetch_chain_back(
             let frame = got.map_err(|e| format!("read: {e}"))?;
             bytes += frame.payload.len() + 13;
             if frame.code == CODE_MODIFIER {
-                let data = deserialize_modifiers(&frame.payload)
-                    .map_err(|e| format!("modifiers parse: {e}"))?;
+                // a message that cannot be read ends the walk, with the headers that came before it kept: they are
+                // the caller's to judge, and were thrown away with the error until finding 80
+                let Ok(data) = deserialize_modifiers(&frame.payload) else {
+                    return Ok((
+                        out,
+                        Cost {
+                            connect_ms,
+                            held_ms: t0.elapsed().as_millis(),
+                            requests_sent: requests,
+                            bytes_received: bytes,
+                        },
+                    ));
+                };
                 if data.type_id == HEADER_TYPE {
-                    if let Some((_, b)) = data.modifiers.into_iter().find(|(id, _)| *id == want) {
+                    if let Some((_, b)) = data
+                        .modifiers
+                        .into_iter()
+                        .find(|(id, b)| *id == want && header_sized(b))
+                    {
                         break b;
                     }
                 }
@@ -541,12 +566,11 @@ pub async fn fetch_run_forward(
         } else if frame.code == CODE_MODIFIER {
             if let Ok(data) = deserialize_modifiers(&frame.payload) {
                 if data.type_id == HEADER_TYPE {
-                    // only what was asked for is kept: a peer cannot make this hold more than three batches
-                    got.extend(
-                        data.modifiers
-                            .into_iter()
-                            .filter(|(id, _)| batches.iter().any(|ids| ids.contains(id))),
-                    );
+                    // only what was asked for is kept, and only if it is of a header's size: a peer cannot make this
+                    // hold more than three batches of headers
+                    got.extend(data.modifiers.into_iter().filter(|(id, b)| {
+                        header_sized(b) && batches.iter().any(|ids| ids.contains(id))
+                    }));
                 }
             }
             for ids in &batches {
@@ -573,6 +597,17 @@ pub async fn fetch_run_forward(
 
 pub const EXTENSION_TYPE: u8 = 108;
 
+/// The most block sections one request keeps, in bytes: two of the largest messages taken. A limit of the wallet's own.
+pub const MAX_SECTIONS_BYTES: usize = 2 * crate::wire::MAX_PAYLOAD_SIZE;
+
+/// Is this of a header's size? A header is some 220 bytes, and the reference node takes none of 1000 or more in a sync
+/// message (`ErgoSyncInfoSerializer.MaxHeaderSize`). A peer answering a request for headers may send, for each id
+/// asked, anything up to a whole message (8 MB): what is not of a header's size is not a header and is not kept, so
+/// that what a peer can make the wallet hold is counted in headers and not in messages (finding 80).
+fn header_sized(bytes: &[u8]) -> bool {
+    bytes.len() < crate::wire::MAX_HEADER_SIZE
+}
+
 /// A block section as a peer serves it: its id and its bytes.
 pub type Section = ([u8; 32], Vec<u8>);
 
@@ -595,6 +630,7 @@ pub async fn fetch_sections(
         .map_err(|e| format!("request send: {e}"))?;
     let deadline = Instant::now() + wait;
     let (mut out, mut bytes): (Vec<Section>, usize) = (vec![], 0);
+    let mut held = 0usize;
     while out.len() < ids.len() {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             break;
@@ -605,14 +641,22 @@ pub async fn fetch_sections(
         let frame = got.map_err(|e| format!("read: {e}"))?;
         bytes += frame.payload.len() + 13;
         if frame.code == CODE_MODIFIER {
-            let data = deserialize_modifiers(&frame.payload)
-                .map_err(|e| format!("modifiers parse: {e}"))?;
+            // a message that cannot be read ends the wait, with what came before it kept
+            let Ok(data) = deserialize_modifiers(&frame.payload) else {
+                break;
+            };
             if data.type_id == type_id {
-                out.extend(
-                    data.modifiers
-                        .into_iter()
-                        .filter(|(id, _)| ids.contains(id)),
-                );
+                // what was asked for, each once (a peer sending one section again and again would otherwise fill the
+                // answer with it), and no more in all than `MAX_SECTIONS_BYTES`
+                for (id, b) in data.modifiers {
+                    if ids.contains(&id)
+                        && !out.iter().any(|(had, _)| *had == id)
+                        && held + b.len() <= MAX_SECTIONS_BYTES
+                    {
+                        held += b.len();
+                        out.push((id, b));
+                    }
+                }
             }
         }
     }
@@ -734,7 +778,7 @@ pub async fn sync_forward(
                 continue;
             }
             for (id, b) in data.modifiers {
-                if ids.contains(&id) {
+                if ids.contains(&id) && header_sized(&b) {
                     got.insert(id, b);
                 }
             }
@@ -957,9 +1001,15 @@ pub async fn serve(
         });
     }
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let Ok(Ok((mut stream, _peer))) = tokio::time::timeout(left, listener.accept()).await
-        else {
-            break;
+        let (mut stream, _peer) = match tokio::time::timeout(left, listener.accept()).await {
+            Ok(Ok(taken)) => taken,
+            // one connection that could not be taken (it was reset before it was taken, or the process is out of
+            // descriptors for the moment) is not the end of the service: wait a little and take the next
+            Ok(Err(_)) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(_) => break,
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;

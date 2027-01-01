@@ -60,7 +60,8 @@ Settings as `http://HOST:PORT`.
 ## Signing
 
 A release build is signed with the key named in `~/.gradle/gradle.properties` (`tachysStoreFile` and the rest; see
-`app/build.gradle.kts`); with none it is signed with the debug key. A release of this project carries APKs signed with
+`app/build.gradle.kts`); with none it is refused (finding 63), unless it is the copy that installs beside the real app
+(`-PtachysIdSuffix=.test`), which is signed with the debug key. A release of this project carries APKs signed with
 the project's key (`arm64-v8a` for phones from about 2016 on, `armeabi-v7a` for older ones). One you build
 yourself is signed by you, and Android will only update an app with another signed by the same key: removing
 the app to change keys removes its wallets, so write the seed phrases down first.

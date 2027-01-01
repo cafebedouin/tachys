@@ -1,6 +1,25 @@
 use super::*;
 use ergo_primitives::vlq::VlqError;
 
+// ----- happy path -----
+
+#[test]
+fn single_modifier_size_boundary_matches_encoder() {
+    let limit = MAX_MODIFIER_WITH_RESERVE - MODIFIERS_HEADER_RESERVE - MODIFIER_ENTRY_RESERVE;
+    for size in [0, limit, limit + 1] {
+        let data = ModifiersData {
+            type_id: ModifierTypeId::ADProofs.as_byte(),
+            modifiers: vec![([1; 32], vec![0; size])],
+        };
+        assert_eq!(
+            single_modifier_fits(size),
+            serialize_modifiers(&data).is_ok(),
+            "section bytes={size}"
+        );
+    }
+    assert!(!single_modifier_fits(usize::MAX));
+}
+
 #[test]
 fn inv_roundtrip() {
     let data = InvData {
@@ -85,6 +104,33 @@ fn serialize_sync_info_rejects_oversize_inputs() {
         serialize_sync_info(&oversize_header),
         Err(MessageError::PayloadTooLarge(_))
     ));
+
+    // V2: exactly MAX_HEADER_SIZE is also rejected — Scala uses a strict
+    // `headerBytesCount < MaxHeaderSize` require.
+    let boundary_header = SyncInfo::V2 {
+        headers: vec![vec![0u8; MAX_HEADER_SIZE]],
+    };
+    assert!(matches!(
+        serialize_sync_info(&boundary_header),
+        Err(MessageError::PayloadTooLarge(_))
+    ));
+}
+
+#[test]
+fn deserialize_sync_info_v2_rejects_header_at_exact_max_size() {
+    // Hand-build the V2 payload: ushort 0, marker 0xFF, count 1, then a
+    // ushort length of exactly MAX_HEADER_SIZE. Scala rejects this.
+    let mut w = VlqWriter::new();
+    w.put_u16(0);
+    w.put_u8(SYNC_V2_MARKER as u8);
+    w.put_u8(1);
+    w.put_u16(MAX_HEADER_SIZE as u16);
+    w.put_bytes(&vec![0u8; MAX_HEADER_SIZE]);
+    let err = deserialize_sync_info(&w.result()).expect_err("exact max must be rejected");
+    assert!(matches!(
+        err,
+        MessageError::PayloadTooLarge(MAX_HEADER_SIZE)
+    ));
 }
 
 #[test]
@@ -109,6 +155,19 @@ fn serialize_manifest_rejects_oversize_and_utxo_chunk_shares_cap() {
 }
 
 #[test]
+fn utxo_chunk_above_the_manifest_cap_is_parsed() {
+    let mut w = VlqWriter::new();
+    w.put_u32(9_000_000);
+    w.put_bytes(&vec![7; 9_000_000]);
+    let payload = w.result();
+    assert_eq!(deserialize_utxo_chunk(&payload).unwrap().len(), 9_000_000);
+    assert!(matches!(
+        deserialize_manifest(&payload),
+        Err(MessageError::PayloadTooLarge(_))
+    ));
+}
+
+#[test]
 fn serialize_nipopow_proof_cap_counts_prefix_and_pad() {
     // The 2 MB cap bounds the whole frame (4-byte len prefix + proof +
     // 2-byte pad). A proof of exactly 2_000_000 bytes overflows the cap
@@ -126,53 +185,47 @@ fn serialize_nipopow_proof_cap_counts_prefix_and_pad() {
 }
 
 #[test]
-fn deserialize_modifiers_size_check_matches_serializer_accounting() {
-    // Regression for the +4 length-prefix accounting. The
-    // serializer counts `MODIFIER_ID_SIZE + 4 + obj_len` per
-    // entry (`message.rs:118-123`); the deserializer historically
-    // counted only `MODIFIER_ID_SIZE + obj_len`, leaving a
-    // 4-byte-per-entry undercount that let crafted multi-entry
-    // payloads slip past the `MAX_MODIFIER_WITH_RESERVE` guard.
-    //
-    // Directly craft a payload (bypassing the connection-layer
-    // `MAX_PAYLOAD_SIZE` check) with 250 000 zero-length entries
-    // so the corrected accounting (`5 + 250_000 * 36 = 9_000_005`)
-    // exceeds the reserve cap (`8_194_304`) and triggers
-    // `ModifiersTooLarge`. Under the buggy accounting
-    // (`5 + 250_000 * 32 = 8_000_005`) this fits and the payload
-    // would be accepted.
-    let n: u32 = 250_000;
+fn deserialize_modifiers_enforces_byte_reserve_before_reading_payload() {
     let mut w = VlqWriter::new();
     w.put_u8(101);
-    w.put_u32(n);
-    let mut payload = w.result();
-    for _ in 0..n {
-        payload.extend_from_slice(&[0u8; 32]); // id
-        payload.push(0); // VLQ-encoded obj_len = 0
+    w.put_u32(2);
+    w.put_bytes(&[0u8; 32]);
+    w.put_u32(0);
+    w.put_bytes(&[1u8; 32]);
+    w.put_u32((MAX_MODIFIER_WITH_RESERVE - 5 - 2 * MODIFIER_ID_SIZE) as u32);
+    let result = deserialize_modifiers(&w.result());
+    assert!(matches!(result, Err(MessageError::ModifiersTooLarge(_))));
+}
+
+#[test]
+fn deserialize_modifiers_count_boundary() {
+    let mut w = VlqWriter::new();
+    w.put_u8(101);
+    w.put_u32(MAX_MODIFIERS as u32);
+    for _ in 0..MAX_MODIFIERS {
+        w.put_bytes(&[0u8; 32]);
+        w.put_u32(0);
     }
-    let result = deserialize_modifiers(&payload);
-    assert!(
-        matches!(result, Err(MessageError::ModifiersTooLarge(_))),
-        "fixed accounting must reject 250k zero-payload entries, got {result:?}"
-    );
+    let parsed = deserialize_modifiers(&w.result()).unwrap();
+    assert_eq!(parsed.modifiers.len(), MAX_MODIFIERS);
+
+    let mut over = vec![101u8];
+    over.extend_from_slice(&ergo_primitives::vlq::encode_vlq(
+        (MAX_MODIFIERS + 1) as u64,
+    ));
+    assert!(matches!(
+        deserialize_modifiers(&over),
+        Err(MessageError::TooManyModifiers(401))
+    ));
 }
 
 #[test]
 fn deserialize_modifiers_huge_count_does_not_oom() {
-    // type_id (1B) + count = i32::MAX (VLQ) + no entries. Before the cap,
-    // `Vec::with_capacity(count)` reserved ~120 GiB and aborted; the
-    // `min(remaining / MIN_MODIFIER_ENTRY_BYTES)` bound reserves only what
-    // the payload can hold, so this returns a decode error. (The test
-    // reaching its assertion at all is the regression guard.)
-    let mut payload = vec![101u8]; // type_id
+    let mut payload = vec![101u8];
     payload.extend_from_slice(&ergo_primitives::vlq::encode_vlq(i32::MAX as u64));
-    // Pin the failure class to a byte-read error (the loop reached the first
-    // entry and ran out of bytes), NOT a semantic reject. An accidental
-    // "cap became a reject" regression would surface as a different
-    // `MessageError` variant and fail this match — where `is_err()` wouldn't.
     assert!(matches!(
         deserialize_modifiers(&payload),
-        Err(MessageError::Read(_))
+        Err(MessageError::TooManyModifiers(_))
     ));
 }
 
@@ -926,4 +979,168 @@ fn modifiers_truncation_at_size_limit() {
     assert!(!parsed.modifiers.is_empty());
     // Must parse cleanly (no size error in deserialization)
     assert_eq!(parsed.type_id, 101);
+}
+
+#[test]
+fn modifiers_encoder_matches_count_and_type_decoder_bounds() {
+    let mut data = ModifiersData {
+        type_id: 102,
+        modifiers: (0..MAX_MODIFIERS)
+            .map(|i| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                (id, vec![7])
+            })
+            .collect(),
+    };
+    let parsed = deserialize_modifiers(&serialize_modifiers(&data).unwrap()).unwrap();
+    assert_eq!(parsed.type_id, data.type_id);
+    assert_eq!(parsed.modifiers, data.modifiers);
+    data.modifiers.push(([255; 32], vec![7]));
+    assert!(
+        matches!(serialize_modifiers(&data), Err(MessageError::TooManyModifiers(n)) if n == MAX_MODIFIERS + 1)
+    );
+    data.modifiers.truncate(1);
+    data.type_id = 0;
+    assert!(matches!(
+        serialize_modifiers(&data),
+        Err(MessageError::UnknownModifierType(0))
+    ));
+}
+
+// ---- Full-frame golden vectors ----
+//
+// Expected bytes computed independently (Python, hashlib.blake2b) from the
+// reference layout, `MessageSerializer.scala:22-34` (v6.0.7):
+// `magic[4] || code[1] || BE32 length || (checksum[4] = blake2b256(payload)[:4] || payload)`
+// when the payload is non-empty; 9 header bytes when empty.
+
+#[test]
+fn get_peers_full_frame_vector() {
+    use crate::framing::{deserialize_frame, serialize_frame, MessageFrame, MAINNET_MAGIC};
+
+    let payload = serialize_get_peers();
+    assert!(payload.is_empty());
+    // 9-byte frame, no checksum for empty payloads (MessageSerializer.scala:28-31)
+    assert_eq!(
+        hex::encode(serialize_frame(
+            &MAINNET_MAGIC,
+            &MessageFrame {
+                code: 1,
+                payload: payload.clone()
+            }
+        )),
+        "010002040100000000"
+    );
+    let (frame, consumed) =
+        deserialize_frame(&MAINNET_MAGIC, &hex::decode("010002040100000000").unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(consumed, 9);
+    assert_eq!(frame.code, 1);
+    assert!(frame.payload.is_empty());
+    deserialize_get_peers(&frame.payload).unwrap();
+}
+
+#[test]
+fn peers_full_frame_vector() {
+    use crate::framing::{deserialize_frame, serialize_frame, MessageFrame, MAINNET_MAGIC};
+    use crate::handshake::{PeerFeature, PeerSpec, Version};
+
+    let spec = PeerSpec {
+        agent_name: "test".into(),
+        version: Version {
+            major: 1,
+            minor: 2,
+            patch: 3,
+        },
+        node_name: "node".into(),
+        declared_address: None,
+        features: vec![PeerFeature::Mode {
+            state_type: 0,
+            verify_tx: true,
+            nipopow: None,
+            blocks_to_keep: -1,
+        }],
+    };
+    let payload = serialize_peers(&[spec]);
+    // putUInt(1) [VLQ] + shortString("test") + 3 version bytes + shortString("node")
+    // + option(declaredAddress)=0 + featureCount=1 + mode(id 16, len 4 [VLQ], Utxo|verify|no-nipopow|-1)
+    // (PeersSpec.serialize, BasicMessagesRepo.scala)
+    assert_eq!(
+        hex::encode(&payload),
+        "010474657374010203046e6f64650001100400010001"
+    );
+    let frame = serialize_frame(
+        &MAINNET_MAGIC,
+        &MessageFrame {
+            code: 2,
+            payload: payload.clone(),
+        },
+    );
+    assert_eq!(
+        hex::encode(&frame),
+        "0100020402000000162a357a28010474657374010203046e6f64650001100400010001"
+    );
+    let (parsed, consumed) = deserialize_frame(&MAINNET_MAGIC, &frame).unwrap().unwrap();
+    assert_eq!(consumed, frame.len());
+    assert_eq!(parsed.code, 2);
+    assert_eq!(parsed.payload, payload);
+    let peers = deserialize_peers(&parsed.payload, 64).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].agent_name, "test");
+    assert_eq!(peers[0].node_name, "node");
+}
+
+#[test]
+fn sync_info_v2_full_frame_vector() {
+    use crate::framing::{deserialize_frame, serialize_frame, MessageFrame, MAINNET_MAGIC};
+
+    // One deterministic 220-byte "header" (i*7+3 mod 256).
+    let header: Vec<u8> = (0..220u32).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+    let info = SyncInfo::V2 {
+        headers: vec![header.clone()],
+    };
+    let payload = serialize_sync_info(&info).unwrap();
+    // VLQ putUShort(0)=`00` + marker(-1)=`ff` + count=1 + VLQ putUShort(220)=`dc01` + header
+    assert_eq!(
+        hex::encode(&payload),
+        format!("00ff01dc01{}", hex::encode(&header))
+    );
+    let frame = serialize_frame(
+        &MAINNET_MAGIC,
+        &MessageFrame {
+            code: 65,
+            payload: payload.clone(),
+        },
+    );
+    // length 225=0xe1, blake2b256(payload)[:4]=437c8549 (independent Python compute)
+    let expected = format!("0100020441000000e1437c8549{}", hex::encode(&payload));
+    assert_eq!(hex::encode(&frame), expected);
+    let (parsed, consumed) = deserialize_frame(&MAINNET_MAGIC, &frame).unwrap().unwrap();
+    assert_eq!(consumed, frame.len());
+    assert_eq!(parsed.code, 65);
+    assert_eq!(parsed.payload, payload);
+    match deserialize_sync_info(&parsed.payload).unwrap() {
+        SyncInfo::V2 { headers } => assert_eq!(headers, vec![header]),
+        other => panic!("expected V2, got {other:?}"),
+    }
+}
+
+#[test]
+fn modifier_entries_lists_ids_and_sizes_of_what_is_there() {
+    let modifiers = vec![([1; 32], vec![0xAA; 300]), ([2; 32], vec![0xBB; 5])];
+    let payload = serialize_modifiers(&ModifiersData {
+        type_id: 102,
+        modifiers,
+    })
+    .unwrap();
+    let (type_id, entries) = modifier_entries(&payload).unwrap();
+    assert_eq!(type_id, 102);
+    assert_eq!(entries, [([1; 32], 334), ([2; 32], 38)]);
+    assert_eq!(payload.len(), 2 + 334 + 38);
+    // A payload that ends early gives the entries before that.
+    let (_, entries) = modifier_entries(&payload[..payload.len() - 1]).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(modifier_entries(&[]).is_err());
 }

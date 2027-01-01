@@ -1,13 +1,14 @@
-use ergo_primitives::digest::ModifierId;
+use ergo_primitives::digest::{Digest32, ModifierId};
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
+use crate::ergo_box::ErgoBox;
 use crate::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION;
 use crate::error::WriteError;
-use crate::transaction::{read_transaction, write_transaction, Transaction};
+use crate::transaction::{read_transaction, transaction_id, write_transaction, Transaction};
 
 /// A block's transactions section: the header it belongs to plus the
-/// ordered list of transactions. Authenticated by the header's
+/// non-empty ordered list of transactions. Authenticated by the header's
 /// `transactions_root` (Merkle over `transaction_id`s in order).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockTransactions {
@@ -111,8 +112,54 @@ pub const TESTNET_V7_TREE_IN_V4_BLOCK_HEADER_ID: [u8; 32] = [
 /// after this call, and a drained sideband is the safer post-condition — group
 /// elements from this section never leak into a subsequent unrelated read.
 pub fn read_block_transactions(r: &mut VlqReader) -> Result<BlockTransactions, ReadError> {
-    let (block_transactions, _group_elements) = read_block_transactions_with_group_elements(r)?;
+    let (block_transactions, _block_version, _group_elements) = read_block_transactions_inner(r)?;
     Ok(block_transactions)
+}
+
+/// Decode a block-transactions section and return the block version carried by
+/// its wire marker. Markerless sections have version one. Like
+/// [`read_block_transactions`], this drains the reader's group-element sideband.
+pub fn read_block_transactions_with_version(
+    r: &mut VlqReader,
+) -> Result<(BlockTransactions, u8), ReadError> {
+    let (block_transactions, block_version, _group_elements) = read_block_transactions_inner(r)?;
+    Ok((block_transactions, block_version))
+}
+
+/// Block version a section's wire marker carries: `marker - 10_000_000`
+/// truncated to a byte (Scala `(verOrCount - MaxTransactionsInBlock).toByte`)
+/// when the first count exceeds `MAX_TRANSACTIONS_IN_BLOCK`, otherwise one.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L176-L183>
+fn wire_block_version(ver_or_count: u32) -> u8 {
+    if ver_or_count > MAX_TRANSACTIONS_IN_BLOCK {
+        (ver_or_count - MAX_TRANSACTIONS_IN_BLOCK) as u8
+    } else {
+        1
+    }
+}
+
+/// Read only a block-transactions section's header id and the block version
+/// its wire marker carries, without parsing its transactions. Same marker rule
+/// as [`read_block_transactions_with_version`].
+pub fn read_block_transactions_preamble(bytes: &[u8]) -> Result<(ModifierId, u8), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
+    let ver_or_count = r.get_u32_exact()?;
+    Ok((header_id, wire_block_version(ver_or_count)))
+}
+
+/// Read only a block-transactions section's header id and how many transactions
+/// it says it has. Same marker rule as [`read_block_transactions_with_version`].
+pub fn read_block_transactions_count(bytes: &[u8]) -> Result<(ModifierId, u32), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
+    let ver_or_count = r.get_u32_exact()?;
+    let count = if ver_or_count > MAX_TRANSACTIONS_IN_BLOCK {
+        r.get_u32_exact()?
+    } else {
+        ver_or_count
+    };
+    Ok((header_id, count))
 }
 
 /// Re-read a block-transactions section the node itself already accepted and
@@ -126,7 +173,7 @@ pub fn read_block_transactions(r: &mut VlqReader) -> Result<BlockTransactions, R
 /// node has already validated, applied and stored can only make its own history
 /// unreadable.
 ///
-/// This is not hypothetical: mainnet block 545,684 (tx[1], output[0]) holds the
+/// This is not hypothetical: mainnet block 545,684 (`tx[1]`, `output[0]`) holds the
 /// size-delimited ErgoTree `cd07021a8e6f59fd4a`, whose header byte claims tree
 /// version 5. Scala accepted it because at that height the activated script
 /// version was below `VersionContext.JitActivationVersion`, where
@@ -136,12 +183,27 @@ pub fn read_block_transactions(r: &mut VlqReader) -> Result<BlockTransactions, R
 /// `ergo_tree_bytes` and every identifier derived from them is unchanged — a
 /// reader of stored history sees the same raw `ergoTree` the reference serves.
 ///
+/// The limits on scripts and types do hold here, as in the Scala node, which
+/// reads its own store by the rules in force. A section an earlier version
+/// stored can therefore fail to read; its transactions then count as not
+/// stored, while its bytes, its header and the state built from it stay.
+///
 /// **Never call this on bytes received from a peer or a client.** Untrusted
 /// sections go through [`read_block_transactions`], whose gates are the
 /// consensus acceptance rules.
 pub fn read_stored_block_transactions(bytes: &[u8]) -> Result<BlockTransactions, ReadError> {
     let mut r = VlqReader::new(bytes).trusted();
     read_block_transactions(&mut r)
+}
+
+/// Read one transaction of a block from its own bytes, in the version context
+/// [`read_block_transactions`] reads the section of that block in.
+pub fn read_transaction_of_block(
+    bytes: &[u8],
+    block_version: u8,
+    header_id: &ModifierId,
+) -> Result<Transaction, ReadError> {
+    read_as_in_block(bytes, block_version, Some(header_id)).map(|(tx, _)| tx)
 }
 
 /// Group-element points per transaction in a block, index-aligned 1:1 with
@@ -161,6 +223,208 @@ pub type PerTxGroupElements = Vec<Vec<[u8; 33]>>;
 pub fn read_block_transactions_with_group_elements(
     r: &mut VlqReader,
 ) -> Result<(BlockTransactions, PerTxGroupElements), ReadError> {
+    let (block_transactions, _block_version, group_elements) = read_block_transactions_inner(r)?;
+    Ok((block_transactions, group_elements))
+}
+
+/// Read one transaction exactly as a section of a block of `block_version`
+/// would read it. The bytes must hold nothing else.
+pub fn read_transaction_as_in_block(
+    bytes: &[u8],
+    block_version: u8,
+) -> Result<Transaction, ReadError> {
+    read_as_in_block(bytes, block_version, None).map(|(tx, _)| tx)
+}
+
+fn read_as_in_block(
+    bytes: &[u8],
+    block_version: u8,
+    header_id: Option<&ModifierId>,
+) -> Result<(Transaction, Vec<[u8; 33]>), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    enter_block_scope(&mut r, block_version, header_id);
+    let tx = read_transaction(&mut r)?;
+    if !r.is_empty() {
+        return Err(ReadError::InvalidData(format!(
+            "{} trailing bytes after transaction",
+            r.remaining()
+        )));
+    }
+    Ok((tx, r.take_group_elements()))
+}
+
+/// A transaction in the form a block carries: `transaction` was read from
+/// `bytes`, and writing it gives `bytes` again.
+#[derive(Debug, Clone)]
+pub struct BlockFormTransaction {
+    /// The transaction as a block section's reader returns it.
+    pub transaction: Transaction,
+    /// Its serialized form, as a block section carries it.
+    pub bytes: Vec<u8>,
+    /// Its id.
+    pub id: ModifierId,
+    /// The group elements met while reading, which validation checks to be
+    /// points of the curve.
+    pub group_elements: Vec<[u8; 33]>,
+}
+
+/// Why a transaction has no [`BlockFormTransaction`].
+#[derive(Debug, thiserror::Error)]
+pub enum BlockFormError {
+    /// The received bytes are not a transaction.
+    #[error("received transaction: {0}")]
+    Received(ReadError),
+    /// The given transaction cannot be written.
+    #[error("transaction cannot be written: {0}")]
+    Write(WriteError),
+    /// The written form cannot be read.
+    #[error("transaction cannot be put into a block: {0}")]
+    ReadBack(ReadError),
+    /// The written form is another transaction; names the part.
+    #[error("transaction cannot be put into a block as it is: {0}")]
+    Changed(&'static str),
+}
+
+/// The form a block of `block_version` gives `tx`: written, then read back.
+/// Fails when it does not read back as `tx`.
+pub fn block_form(
+    tx: &Transaction,
+    block_version: u8,
+) -> Result<BlockFormTransaction, BlockFormError> {
+    block_form_of_written(tx, write_to_vec(tx)?, block_version)
+}
+
+/// [`block_form`] of a transaction received outside a block, whose bytes are
+/// read under `activated_script_version` as Scala's pool and network layer do
+/// (`VersionContext.withVersions(activated, activated)`). Bytes after the
+/// transaction are dropped. Bytes already in their block form are read and
+/// written once.
+pub fn block_form_of_received(
+    bytes: &[u8],
+    activated_script_version: u8,
+    block_version: u8,
+) -> Result<BlockFormTransaction, BlockFormError> {
+    let mut r = VlqReader::new(bytes).with_activated_script_version(activated_script_version);
+    let received = read_transaction(&mut r).map_err(BlockFormError::Received)?;
+    let written = write_to_vec(&received)?;
+    // A section of this version is read in the same context, so reading the
+    // same bytes again would give the same transaction.
+    let same_context = (block_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8
+        && activated_script_version == block_version - 1;
+    if written == bytes && same_context {
+        let id = transaction_id(&received).map_err(BlockFormError::Write)?;
+        return Ok(BlockFormTransaction {
+            transaction: received,
+            bytes: written,
+            id,
+            group_elements: r.take_group_elements(),
+        });
+    }
+    block_form_of_written(&received, written, block_version)
+}
+
+fn block_form_of_written(
+    tx: &Transaction,
+    bytes: Vec<u8>,
+    block_version: u8,
+) -> Result<BlockFormTransaction, BlockFormError> {
+    let (read, group_elements) =
+        read_as_in_block(&bytes, block_version, None).map_err(BlockFormError::ReadBack)?;
+    if !write_to_vec(&read).is_ok_and(|again| again == bytes) {
+        return Err(BlockFormError::Changed("serialized form"));
+    }
+    let id = transaction_id(tx).map_err(BlockFormError::Write)?;
+    if !transaction_id(&read).is_ok_and(|read_id| read_id == id) {
+        return Err(BlockFormError::Changed("transaction id"));
+    }
+    if output_box_ids(tx, id)? != output_box_ids(&read, id)? {
+        return Err(BlockFormError::Changed("output box id"));
+    }
+    Ok(BlockFormTransaction {
+        transaction: read,
+        bytes,
+        id,
+        group_elements,
+    })
+}
+
+fn write_to_vec(tx: &Transaction) -> Result<Vec<u8>, BlockFormError> {
+    let mut w = VlqWriter::new();
+    write_transaction(&mut w, tx).map_err(BlockFormError::Write)?;
+    Ok(w.result())
+}
+
+fn output_box_ids(tx: &Transaction, id: ModifierId) -> Result<Vec<Digest32>, BlockFormError> {
+    tx.output_candidates
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            ErgoBox::new(output.clone(), id, index as u16)
+                .box_id()
+                .map_err(BlockFormError::Write)
+        })
+        .collect()
+}
+
+/// Reader context to restore after a block's transactions.
+struct BlockScope {
+    previous_activated: Option<Option<u8>>,
+    ambient_default: bool,
+}
+
+/// Put `r` in the version context a section of `block_version` parses its
+/// transactions in; see the comment in [`read_block_transactions_inner`].
+/// `header_id` matters only for the public testnet exception.
+fn enter_block_scope(
+    r: &mut VlqReader,
+    block_version: u8,
+    header_id: Option<&ModifierId>,
+) -> BlockScope {
+    let previous_activated = if (block_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8 {
+        let activated = if header_id
+            .is_some_and(|id| id.as_bytes() == &TESTNET_V7_TREE_IN_V4_BLOCK_HEADER_ID)
+        {
+            DEFAULT_ACTIVATED_SCRIPT_VERSION
+        } else {
+            block_version - 1
+        };
+        Some(r.set_activated_script_version(Some(activated)))
+    } else {
+        None
+    };
+    // An earlier block's transactions parse in the ambient context, which on the
+    // network and store paths is Scala's default `VersionContext`: activated 1,
+    // ErgoTree version 1. A reader with no context of its own takes that default
+    // for the section, so registers and context extensions meet the same type
+    // and data checks as the reference (no function types, the V5 embeddable
+    // table) and are re-encoded under the same version.
+    // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L184-L202
+    let ambient_default = previous_activated.is_none()
+        && r.activated_script_version().is_none()
+        && r.ergo_tree_version().is_none();
+    if ambient_default {
+        r.set_activated_script_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+        r.set_ergo_tree_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+    }
+    BlockScope {
+        previous_activated,
+        ambient_default,
+    }
+}
+
+fn leave_block_scope(r: &mut VlqReader, scope: BlockScope) {
+    if let Some(previous) = scope.previous_activated {
+        r.set_activated_script_version(previous);
+    }
+    if scope.ambient_default {
+        r.set_activated_script_version(None);
+        r.set_ergo_tree_version(None);
+    }
+}
+
+fn read_block_transactions_inner(
+    r: &mut VlqReader,
+) -> Result<(BlockTransactions, u8, PerTxGroupElements), ReadError> {
     let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
 
     // Scala serializer writes a version marker for blocks with version > 1:
@@ -179,13 +443,18 @@ pub fn read_block_transactions_with_group_elements(
                 "BlockTransactions v2 count {post_marker_count} > cap {MAX_TRANSACTIONS_IN_BLOCK}"
             )));
         }
-        (
-            (ver_or_count - MAX_TRANSACTIONS_IN_BLOCK) as u8,
-            post_marker_count as usize,
-        )
+        (wire_block_version(ver_or_count), post_marker_count as usize)
     } else {
         (1, ver_or_count as usize)
     };
+
+    // Scala constructs BlockTransactions during parse (BlockTransactions.scala:204),
+    // whose invariant at line 42 rejects an empty section, including stored data.
+    if count == 0 {
+        return Err(ReadError::InvalidData(
+            "BlockTransactions must contain at least one transaction".to_owned(),
+        ));
+    }
 
     // Scala `BlockTransactionsSerializer.parse` (`BlockTransactions.scala:184-202`)
     // scopes the transaction parse in `VersionContext.withVersions(blockVersion - 1,
@@ -206,48 +475,71 @@ pub fn read_block_transactions_with_group_elements(
     // instead ("todo: public testnet bug with v7 tree included in v4 block,
     // remove after testnet relaunch"). Without it a testnet IBD wedges on that
     // block exactly as mainnet did on 545,684.
-    let previous_activated = if (block_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8 {
-        let activated = if header_id.as_bytes() == &TESTNET_V7_TREE_IN_V4_BLOCK_HEADER_ID {
-            DEFAULT_ACTIVATED_SCRIPT_VERSION
-        } else {
-            block_version - 1
-        };
-        Some(r.set_activated_script_version(Some(activated)))
-    } else {
-        None
-    };
+    let scope = enter_block_scope(r, block_version, Some(&header_id));
 
     // Discard any points read before the first transaction (header_id/count
     // carry none, but a reused reader could) so each per-tx Vec holds only that
     // transaction's points.
     let _ = r.take_group_elements();
 
-    let mut transactions = Vec::with_capacity(count.min(TRANSACTIONS_VEC_SOFT_CAP));
-    let mut per_tx_group_elements = Vec::with_capacity(count.min(TRANSACTIONS_VEC_SOFT_CAP));
+    let initial_capacity = count
+        .min(TRANSACTIONS_VEC_SOFT_CAP)
+        // Size the initial reservation from the bytes present as well.
+        .min(r.remaining());
+    let mut transactions = Vec::with_capacity(initial_capacity);
+    let mut per_tx_group_elements = Vec::with_capacity(initial_capacity);
     let parsed = (|| {
         for tx_idx in 0..count {
             let tx = read_transaction(r)
                 .map_err(|e| ReadError::InvalidData(format!("tx[{tx_idx}]: {e}")))?;
+            // Missing inputs/outputs are validation failures (ErgoTransaction.scala:93-94),
+            // not parse failures: committed bytes must reach header invalidation.
             transactions.push(tx);
             per_tx_group_elements.push(r.take_group_elements());
         }
         Ok::<(), ReadError>(())
     })();
-    if let Some(previous) = previous_activated {
-        r.set_activated_script_version(previous);
-    }
+    leave_block_scope(r, scope);
     parsed?;
     Ok((
         BlockTransactions {
             header_id,
             transactions,
         },
+        block_version,
         per_tx_group_elements,
     ))
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// SANTA `BlockTransactions.reader_scope` (blessed by ergo-core 6.0.6):
+    /// `ErgoTransactionSerializer.parse` wraps each transaction in a new
+    /// `SigmaByteReader`, so every transaction starts with an empty binding
+    /// store. #2's second transaction uses a variable only the first one
+    /// binds and must be rejected; the others round-trip byte-identically.
+    #[test]
+    fn block_transactions_start_each_transaction_with_an_empty_binding_store() {
+        for (name, hex, accept) in [
+            ("block-depth-left-then-plain-accept#0", "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade20402012273c73313bd759c7a0e122d48a6b452a378a24fc783280e8d3789f08f5567b20000000001c0843d0b6dd1efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefeffd01000001e21828951e367099a66b8cac0f867c2297848003ab45f38d8c3b864598d728590000000001c0843d0008d3010000", true),
+            ("block-plain-then-depth-left-accept#1", "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade2040201e21828951e367099a66b8cac0f867c2297848003ab45f38d8c3b864598d728590000000001c0843d0008d3010000012273c73313bd759c7a0e122d48a6b452a378a24fc783280e8d3789f08f5567b20000000001c0843d0b6dd1efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefeffd010000", true),
+            ("block-valdef-then-valuse-reject#2", "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade2040201456971d1f52b5bafce6e5c94848a0892d936cfe52a65d6a75d48d1fcc586f9f60000000001c0843d00d801d60108d3720101000001b2c4c3246f9b3015b4fea907cb8b0748e5c6c434c665d8cf2b2668427caf97620000000001c0843d007201010000", false),
+            ("block-valdef-then-own-valdef-accept#3", "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade2040201456971d1f52b5bafce6e5c94848a0892d936cfe52a65d6a75d48d1fcc586f9f60000000001c0843d00d801d60108d37201010000015dea0e5b89dbbc08eb741989221dda7428575bb695d2a75bb15e434e379af43b0000000001c0843d00d801d60108d37201010000", true),
+        ] {
+            let bytes = hex::decode(hex).unwrap();
+            let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+            let result = read_block_transactions(&mut r);
+            assert_eq!(result.is_ok(), accept, "{name}: {result:?}");
+            if let Ok(bt) = result {
+                let mut marker = VlqReader::new(&bytes[32..]);
+                let version = (marker.get_u32_exact().unwrap() - MAX_TRANSACTIONS_IN_BLOCK) as u8;
+                let mut w = VlqWriter::new();
+                write_block_transactions_with_version(&mut w, &bt, version).unwrap();
+                assert_eq!(w.result(), bytes, "{name}: round trip");
+            }
+        }
+    }
     use super::*;
     use crate::ergo_box::ErgoBoxCandidate;
     use crate::ergo_tree::{read_ergo_tree, ErgoTree};
@@ -265,6 +557,9 @@ mod tests {
             version: 0,
             has_size: true,
             constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's
@@ -273,7 +568,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -308,21 +605,6 @@ mod tests {
     // ----- round-trips -----
 
     #[test]
-    fn block_transactions_roundtrip_empty() {
-        let bt = BlockTransactions {
-            header_id: ModifierId::from_bytes([0x11; 32]),
-            transactions: vec![],
-        };
-        let mut w = VlqWriter::new();
-        write_block_transactions(&mut w, &bt).unwrap();
-        let data = w.result();
-        let mut r = VlqReader::new(&data);
-        let decoded = read_block_transactions(&mut r).unwrap();
-        assert!(r.is_empty(), "leftover bytes");
-        assert_eq!(decoded, bt);
-    }
-
-    #[test]
     fn block_transactions_roundtrip_one_tx() {
         let bt = BlockTransactions {
             header_id: ModifierId::from_bytes([0x22; 32]),
@@ -335,6 +617,34 @@ mod tests {
         let decoded = read_block_transactions(&mut r).unwrap();
         assert!(r.is_empty(), "leftover bytes");
         assert_eq!(decoded, bt);
+    }
+
+    #[test]
+    fn block_transactions_missing_inputs_or_outputs_roundtrip() {
+        let mut no_output = make_tx(0xBB);
+        no_output.output_candidates.clear();
+        let no_input = Transaction {
+            inputs: vec![],
+            data_inputs: vec![],
+            output_candidates: vec![make_candidate(1_000_000)],
+        };
+        let empty = Transaction {
+            inputs: vec![],
+            data_inputs: vec![],
+            output_candidates: vec![],
+        };
+        let bt = BlockTransactions {
+            header_id: ModifierId::from_bytes([0x57; 32]),
+            transactions: vec![empty, no_input, no_output],
+        };
+        let mut w = VlqWriter::new();
+        write_block_transactions(&mut w, &bt).unwrap();
+        let bytes = w.result();
+        let mut reader = VlqReader::new(&bytes);
+        let decoded = read_block_transactions(&mut reader).unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(decoded, bt);
+        assert_eq!(read_stored_block_transactions(&bytes).unwrap(), bt);
     }
 
     /// Pin Scala-canonical v2 wire format for the new
@@ -399,13 +709,125 @@ mod tests {
             write_block_transactions_with_version(&mut w, &bt, v).unwrap();
             let data = w.result();
             let mut r = VlqReader::new(&data);
-            let decoded = read_block_transactions(&mut r).unwrap();
+            let (decoded, decoded_version) = read_block_transactions_with_version(&mut r).unwrap();
             assert!(r.is_empty(), "version {v}: leftover bytes");
+            assert_eq!(
+                decoded_version, v,
+                "version {v}: marker round-trip mismatch"
+            );
             assert_eq!(decoded, bt, "version {v}: roundtrip mismatch");
         }
     }
 
+    #[test]
+    fn markerless_v1_count_is_not_a_version_marker() {
+        let bytes = section_with_v5_tree_output(1);
+        let mut preamble = VlqReader::new(&bytes[32..]);
+        assert_eq!(
+            preamble.get_u32_exact().unwrap(),
+            1,
+            "v1 writes the transaction count directly, with no marker"
+        );
+
+        let mut reader = VlqReader::new(&bytes).with_activated_script_version(1);
+        let decoded = read_block_transactions(&mut reader).unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(
+            decoded.transactions[0].output_candidates[0]
+                .ergo_tree()
+                .version,
+            5,
+            "markerless v1 keeps the ambient parse context"
+        );
+        assert_eq!(reader.activated_script_version(), Some(1));
+    }
+
+    #[test]
+    fn marked_versions_use_the_marker_delta() {
+        for version in [2u8, 3, 4] {
+            let bytes = section_with_v5_tree_output(version);
+            let mut preamble = VlqReader::new(&bytes[32..]);
+            assert_eq!(
+                preamble.get_u32_exact().unwrap(),
+                MAX_TRANSACTIONS_IN_BLOCK + version as u32
+            );
+            let mut reader = VlqReader::new(&bytes);
+            let result = read_block_transactions(&mut reader);
+            if version >= INTERPRETER_60_BLOCK_VERSION {
+                assert!(result.is_err(), "v4 marker must select activated 3");
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "v{version} marker must keep ambient context"
+                );
+            }
+        }
+    }
+
+    /// The preamble reader reports the same version as the full reader for
+    /// every marker shape, including the byte-truncated ones a relaying peer
+    /// can substitute without changing the section id (JVM-checked on
+    /// ergo-core 6.0.7: +260 reads as 4, +256 as 0, +128 and +384 as -128).
+    #[test]
+    fn preamble_version_matches_the_full_reader() {
+        let bt = BlockTransactions {
+            header_id: ModifierId::from_bytes([0x33; 32]),
+            transactions: vec![make_tx(0x01)],
+        };
+        let mut w = VlqWriter::new();
+        write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+        let honest = w.result();
+        let cases: [(Option<u32>, u8); 9] = [
+            (None, 1),
+            (Some(1), 1),
+            (Some(2), 2),
+            (Some(4), 4),
+            (Some(5), 5),
+            (Some(260), 4),
+            (Some(256), 0),
+            (Some(128), 0x80),
+            (Some(384), 0x80),
+        ];
+        for (delta, expected) in cases {
+            let mut w = VlqWriter::new();
+            w.put_bytes(&honest[..32]);
+            if let Some(delta) = delta {
+                w.put_u32(MAX_TRANSACTIONS_IN_BLOCK + delta);
+            }
+            w.put_u32(1);
+            // Skip the honest section's 4-byte marker and its 1-byte count.
+            w.put_bytes(&honest[37..]);
+            let bytes = w.result();
+            let (header_id, version) = read_block_transactions_preamble(&bytes).unwrap();
+            assert_eq!(header_id, bt.header_id, "{delta:?}");
+            assert_eq!(version, expected, "{delta:?}");
+            let (_, full) = read_block_transactions_with_version(&mut VlqReader::new(&bytes))
+                .unwrap_or_else(|error| panic!("{delta:?}: {error:?}"));
+            assert_eq!(full, version, "{delta:?}");
+        }
+    }
+
     // ----- error paths -----
+
+    #[test]
+    fn block_transactions_zero_count_rejected() {
+        for version in [1, 2, 4] {
+            let bt = BlockTransactions {
+                header_id: ModifierId::from_bytes([0x11; 32]),
+                transactions: vec![],
+            };
+            let mut writer = VlqWriter::new();
+            write_block_transactions_with_version(&mut writer, &bt, version).unwrap();
+            let bytes = writer.result();
+            for result in [
+                read_block_transactions(&mut VlqReader::new(&bytes)),
+                read_stored_block_transactions(&bytes),
+            ] {
+                assert!(matches!(result, Err(ReadError::InvalidData(ref message))
+                    if message.contains("must contain at least one transaction")));
+            }
+        }
+    }
 
     /// Build a v2+ marker preamble (header_id + marker only, no count or
     /// txs) so callers can append a hostile or boundary count and assert
@@ -515,6 +937,55 @@ mod tests {
             let mut r = VlqReader::new(&bytes).with_activated_script_version(1);
             let _ = read_block_transactions(&mut r);
             assert_eq!(r.activated_script_version(), Some(1));
+        }
+    }
+
+    /// SANTA `BlockTransactions.function_type_versions`: one transaction whose
+    /// output R4, or whose input's context extension, is the empty
+    /// `Coll[Int => Int]` (`0c 70 01 04 04 00 00`), in a version-4 section.
+    const REGISTER_FUNC_V4: &str = "6810028537e9a4d4d522bff80cf08fafb47b9b59ab80a43ac2ffd99901f38d3384ade204010100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710000000001c0843d0008d30100010c700104040000";
+    const EXTENSION_FUNC_V4: &str = "6810028537e9a4d4d522bff80cf08fafb47b9b59ab80a43ac2ffd99901f38d3384ade204010100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710001000c700104040000000001c0843d0008d3010000";
+
+    /// A section below block version 4 parses in the ambient context, which a
+    /// reader with none takes as Scala's default (activated 1, ErgoTree 1). A
+    /// function type in a register or a context extension is unknown there and
+    /// the section is rejected; a version-4 section reads it under (3, 3). A
+    /// caller's own context is kept, and a reader without one is left without
+    /// one. Verdicts from ergo-core 6.0.7's `BlockTransactionsSerializer`.
+    #[test]
+    fn sections_below_version_4_read_registers_and_extensions_in_the_default_context() {
+        for (place, v4_hex) in [
+            ("register", REGISTER_FUNC_V4),
+            ("extension", EXTENSION_FUNC_V4),
+        ] {
+            let v4 = hex::decode(v4_hex).unwrap();
+            let mut r = VlqReader::new(&v4);
+            let bt = read_block_transactions(&mut r)
+                .unwrap_or_else(|e| panic!("{place}: v4 section: {e}"));
+            let mut w = VlqWriter::new();
+            write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+            assert_eq!(w.result(), v4, "{place}: v4 round trip");
+
+            // The same section with marker 3 (MAX_TRANSACTIONS_IN_BLOCK + 3).
+            let mut v3 = v4.clone();
+            v3[32] = 0x83;
+            let mut r = VlqReader::new(&v3);
+            let err = read_block_transactions(&mut r).expect_err("v3 section under (1, 1)");
+            assert!(
+                format!("{err}").contains("SFunc type requires"),
+                "{place}: {err}"
+            );
+            assert_eq!(
+                r.activated_script_version(),
+                None,
+                "{place}: scope restored"
+            );
+            assert_eq!(r.ergo_tree_version(), None, "{place}: scope restored");
+
+            let mut r = VlqReader::new(&v3).with_activated_script_version(3);
+            read_block_transactions(&mut r)
+                .unwrap_or_else(|e| panic!("{place}: v3 section under the caller's (3, 3): {e}"));
+            assert_eq!(r.activated_script_version(), Some(3));
         }
     }
 
@@ -652,5 +1123,83 @@ mod tests {
             ser(2).len() > v1.len(),
             "a real v2 block carries the marker (longer than v1)",
         );
+    }
+
+    // ----- oracle parity -----
+
+    /// Scala parses each transaction of a section on a fresh
+    /// `SigmaByteReader`, so neither the levels a degraded tree leaves open
+    /// nor the val bindings of one transaction reach the next. SANTA
+    /// `BlockTransactions.reader_scope` (https://github.com/mwaddip/santa,
+    /// MIT); JVM (`SantaWireOracle.scala`, sigma-state 6.0.6): #0, #1 and #3
+    /// ACCEPT with their own bytes, #2 REJECT NoSuchElementException. In #0
+    /// the first transaction's tree degrades 109 levels deep, which on a
+    /// shared reader would reject the second transaction's `sigmaProp(true)`.
+    #[test]
+    fn block_transactions_each_transaction_starts_a_fresh_reader() {
+        for (name, section, accept) in [
+            (
+                "block-depth-left-then-plain-accept#0",
+                "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade20402012273c73313bd759c7a0e122d48a6b452a378a24fc783280e8d3789f08f5567b20000000001c0843d0b6dd1efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefeffd01000001e21828951e367099a66b8cac0f867c2297848003ab45f38d8c3b864598d728590000000001c0843d0008d3010000",
+                true,
+            ),
+            (
+                "block-plain-then-depth-left-accept#1",
+                "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade2040201e21828951e367099a66b8cac0f867c2297848003ab45f38d8c3b864598d728590000000001c0843d0008d3010000012273c73313bd759c7a0e122d48a6b452a378a24fc783280e8d3789f08f5567b20000000001c0843d0b6dd1efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefeffd010000",
+                true,
+            ),
+            (
+                "block-valdef-then-valuse-reject#2",
+                "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade2040201456971d1f52b5bafce6e5c94848a0892d936cfe52a65d6a75d48d1fcc586f9f60000000001c0843d00d801d60108d3720101000001b2c4c3246f9b3015b4fea907cb8b0748e5c6c434c665d8cf2b2668427caf97620000000001c0843d007201010000",
+                false,
+            ),
+            (
+                "block-valdef-then-own-valdef-accept#3",
+                "bfbc8c5cb61b59dd3cd2918450c7272600312b3b8c929808b09e76253d1bfecf84ade2040201456971d1f52b5bafce6e5c94848a0892d936cfe52a65d6a75d48d1fcc586f9f60000000001c0843d00d801d60108d37201010000015dea0e5b89dbbc08eb741989221dda7428575bb695d2a75bb15e434e379af43b0000000001c0843d00d801d60108d37201010000",
+                true,
+            ),
+        ] {
+            let bytes = hex::decode(section).unwrap();
+            let mut r = VlqReader::new(&bytes);
+            let result = read_block_transactions(&mut r);
+            if accept {
+                let bt = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(r.is_empty(), "{name}");
+                let mut w = VlqWriter::new();
+                write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+                assert_eq!(w.result(), bytes, "{name}: round trip");
+            } else {
+                assert!(result.is_err(), "{name}");
+            }
+        }
+    }
+
+    /// Every recorded mainnet transaction is already in the form a block
+    /// carries, so nothing changes for it.
+    #[test]
+    fn recorded_mainnet_transactions_are_in_block_form() {
+        let mut count = 0;
+        for json in [
+            include_str!("../../test-vectors/mainnet/blocks_417785_417800.json"),
+            include_str!("../../test-vectors/mainnet/blocks_700000_700010.json"),
+            include_str!("../../test-vectors/mainnet/blocks_844665_844680.json"),
+        ] {
+            let blocks: serde_json::Value = serde_json::from_str(json).unwrap();
+            for tx in blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|block| block["transactions"].as_array().unwrap())
+            {
+                let bytes = hex::decode(tx["bytes"].as_str().unwrap()).unwrap();
+                for (activated, block_version) in [(1, 2), (2, 3), (3, 4)] {
+                    let form = block_form_of_received(&bytes, activated, block_version).unwrap();
+                    assert_eq!(form.bytes, bytes);
+                    assert_eq!(hex::encode(form.id.as_bytes()), tx["id"].as_str().unwrap());
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 100, "{count}");
     }
 }

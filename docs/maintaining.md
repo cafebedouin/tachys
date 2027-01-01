@@ -36,14 +36,29 @@ call this one. Written for one person.
 
 ## Dependencies
 
-- **sigma-rust** is pinned by revision in `crates/*/Cargo.toml` (the same revision everywhere). To move it: change
-  every occurrence, `cargo update`, run the tests and the four rig recipes, and read its changelog for anything
-  touching signing, box selection or the AVL verifier.
-- **The vendored codec** (`vendor/arkadianet-codec/`) is a copy; its `NOTICE.md` records the upstream commit. It is
-  not edited here. To take an upstream fix, copy the files again from a named commit and update the notice. It is
-  no longer in the program: the wallet's own codec is `crates/tachys-net/src/wire.rs`, and the vendored one is what
-  the tests hold it to. A change to `wire.rs` that those tests refuse is a change to what peers are sent or what is
-  taken from them: it wants a reason from the reference node, not from here.
+- **sigma-rust** is pinned by revision in `crates/*/Cargo.toml` and `fuzz/Cargo.toml` (the same revision everywhere).
+  To move it: change every occurrence, let a build bring the two lock files along (`cargo check`, and
+  `cargo +nightly metadata` in `fuzz/`; not a bare `cargo update`, which moves everything), run the tests, the
+  four fuzz targets and the rig recipes, and read its changelog for anything touching signing, box selection or
+  the AVL verifier.
+  Since finding 78 the revision is on the maintainer's fork, cafebedouin/sigma-rust, branch `tachys-pin`:
+  ergoplatform/sigma-rust at 688511d and three commits, which bring two rules the reference node has had since
+  sigmastate 6.0.7 (a type nests at most eight deep; a collection of elements that take no bytes is refused). The
+  branch must stay, or a release can no longer be built from its source. Go back to ergoplatform/sigma-rust when
+  its `develop` has both rules: `crates/tachys-cli/tests/refused_shapes.rs` fails, or ends, on a revision that
+  lacks either (it goes by the errors' words, so one that has both rules in other words fails it too: read what
+  it prints).
+- **The vendored codec** (`vendor/arkadianet-codec/`) is a copy; its `NOTICE.md` records the upstream commit, what
+  is left out and the one change made to two manifests. Its sources are not edited here. To take an upstream fix,
+  copy the files again from a named commit and update the notice: each crate but its `tests/`, then whatever its
+  unit tests read from outside the crate (they say so by failing). It is no longer in the program: the wallet's own
+  codec is `crates/tachys-net/src/wire.rs`, and the vendored one is what the tests hold it to. A change to `wire.rs`
+  that those tests refuse is a change to what peers are sent or what is taken from them: it wants a reason from the
+  reference node, not from here. The same holds the other way: when a newer copy and `wire.rs` disagree, the
+  reference node's source says which is right (findings 79 and 80 went so, and found the copy other than the
+  reference in ten places, each now an exception named in `tests/wire.rs`). Its tests want a newer Rust than the
+  wallet does (`Cargo.toml`), so CI's oldest-Rust job checks
+  the program and the libraries without their tests.
 - **`Cargo.lock` is tracked** and CI builds with `--locked`.
 - **The Android side** pins its plugin, Kotlin and Compose versions in `android/build.gradle.kts` and
   `android/app/build.gradle.kts`. After moving any, build and try the app on the oldest and the newest phone to
@@ -92,7 +107,7 @@ What changed is the findings added to `docs/research/findings.md` since the last
 
 1. Refresh the checkpoint (`./refresh-anchors.sh`, which fetches, compares its sources (each network's well-known nodes, and its
    explorer for the id; two that agree are needed) and writes the two files, and commits nothing; `--check` writes
-   nothing, and `mainnet` or `testnet` does one network: read what it says and `git diff anchors/`; the rules are above), set the version (`crates/*/Cargo.toml`, the three alike, then any `cargo` command
+   nothing, and `mainnet` or `testnet` does one network: read what it says and `git diff anchors/`; the rules are above), set the version (`crates/*/Cargo.toml`, the four alike, then any `cargo` command
    to bring `Cargo.lock` along; `versionCode` and `versionName` in `android/app/build.gradle.kts`), commit, push,
    and wait for CI.
 2. Tag that commit `vX.Y.Z` and push the tag. `.github/workflows/release.yml` then runs the wallet's tests, builds

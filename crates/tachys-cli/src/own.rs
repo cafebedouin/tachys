@@ -65,6 +65,7 @@ impl Drop for Entered {
 pub(crate) fn runtime_of_its_own() -> tokio::runtime::Runtime {
     let own = Own::new();
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(crate::WORKER_STACK)
         .enable_all()
         .on_thread_start(move || join(&own))
         .build()
@@ -83,6 +84,7 @@ mod tests {
         let mine = Own::new();
         let theirs = mine.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(crate::WORKER_STACK)
             .enable_all()
             .on_thread_start(move || join(&theirs))
             .build()

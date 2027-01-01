@@ -15,7 +15,7 @@
 //!   Its read splits into a header phase and a body phase so a caller
 //!   can budget a frame's declared size before the body is read.
 //! * [`handshake`] — version exchange + features negotiation; the
-//!   gate before a peer is promoted to [`peer::Peer`].
+//!   gate before a peer is promoted to [`peer::PeerInfo`].
 //! * [`message`] — typed P2P message enum and parser/serializer
 //!   matching Scala's `MessageSpec` registrations.
 //! * [`peer`] — per-peer state machine (handshaking → handshaked →
@@ -27,8 +27,8 @@
 //!   re-discovery tax to slow churn.
 //! * [`partition`] — throughput-aware partition layer that splits
 //!   peers into front (delivering) and back (idle) groups.
-//! * [`throttle`] — token-bucket request rate limiter applied
-//!   per-peer.
+//! * [`throttle`] — per-peer inbound rate limiting plus aggregate outbound
+//!   modifier serve budgets.
 //! * [`assembly`] — block-section reassembly: walks header →
 //!   transactions / extension / AD-proofs and computes section ids.
 //! * [`delivery`] — outstanding-modifier tracker: per-peer pending

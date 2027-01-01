@@ -1807,3 +1807,493 @@ went from 1 to 2 at height 670,209 (an epoch's first block), and every first run
 **Tests.** `off_mainnet_the_first_block_of_an_epoch_may_rise_by_any_factor_but_fall_only_by_half`; the forged-chain and
 witness tests unchanged and green. **Run:** `cargo tests` (1031 passed) and clippy clean; a fresh first run on testnet
 links ("verdict: Agreed") where it stopped at 670,209 before.
+
+## 78. Two shapes of bytes the reference refuses and the signing library read: one of them ran it out of stack
+
+Before 0.0.3 was tagged the fuzz targets were run, as `docs/maintaining.md` asks. Three ran clean. The other,
+`signed_bytes`, stopped in its ten minutes on 3,401 bytes: one that picks the decoder, and 3,400 that read as the
+start of a transaction and then as one type inside another, thousands deep. sigma-rust's type reader calls itself once
+for each and had no limit on that, at the revision pinned (688511d) or on its `develop` branch today (2026-12-15). A
+stack that runs out ends the process, and since finding 64 the process is the app.
+
+- *What it took, at the old revision in a release build on x86_64.* A type inside a type costs about 845 bytes of
+  stack: a run of the collection code about 2,500 long overflows 2 MB, and one about 9,900 long overflows 8 MB. The
+  3,400 bytes found overflow 2 MB and on 8 MB end in an ordinary error of reading; a debug build overflows 8 MB on
+  them too.
+- *Where it could be reached.* Every byte string the wallet hands to those decoders: a signing request (`wallet
+  request --code`), a payment carried for another wallet (`serve --accept-parcels`, the outbox), a payee's address,
+  and the boxes and transactions a node or peer sends, as bytes or as JSON. A command's own thread has 8 MB
+  (`crates/tachys-c`; the program's main thread by Linux's default), so there it took some 9 to 10 KB. But `serve
+  --accept-parcels` reads a peer's payment on a worker thread of the runtime, which has 2 MB (finding 69 left it so):
+  the 3,400 bytes found, parsed on such a worker as an installed program runs it, overflowed it, and they fit in a
+  carried payment (16 KB). So a stranger could end a wallet that was carrying payments for others. That was run as the
+  parse on a worker, not through `serve` end to end. 0.0.1 and 0.0.2 pin the same revision, so have it (not run on
+  them); 0.0.3, merged and not yet tagged when this was written, is to be tagged with what follows in it. It ends
+  the program; nothing here moves money.
+- *It was known elsewhere.* The reference stops at the ninth type read inside another since sigmastate 6.0.7
+  (`SigmaConstants.MaxTypeDepth` = 8; a code that stands for two collections counts once), which the node ships since
+  v6.0.8. mwaddip/sigma-rust, the fork mwaddip/ergo-node-rust builds on, has the same bound since 2026-11-07.
+  ergoplatform/sigma-rust does not have it on `develop`; it was offered there on 2027-01-01 as pull request 1072,
+  open when this was written. Its value and sigma-proposition readers are bounded at the pinned revision (110
+  levels); the type reader was not. A second reading of the library's source, by another run of the model that wrote
+  this and told nothing of the finding, found this reader too: its word, no person's.
+- *The second shape.* sigmastate 6.0.7 changed one more rule of reading (1020): a collection is refused when its
+  elements are of a type the reference calls zero-width (`Unit`, a collection of such, or a tuple of nothing else).
+  The library lacked that rule too: it read such a collection, and made room for every element it is said to hold. It
+  is reached from the same inputs.
+  A pull request to ergoplatform/sigma-rust has offered the rule since 2026-11-26 (1035, by a-shannon; open, and
+  not reviewed by a maintainer there: the one review on it is this project's maintainer's, of 2026-11-28, which found
+  the branch and the v6.0.8 jar agreeing on 834 inputs); mwaddip/sigma-rust has it. The rest of what 6.0.7 changed, read as a list of files and their differences
+  and not line by line, is its build and its compiler. Releases of the reference before 6.0.7 were not gone through in
+  this way, nor those after it (the node's v6.0.9 ships 6.0.10).
+- *Now* sigma-rust is taken from the maintainer's fork, cafebedouin/sigma-rust, at 9a59066 (branch `tachys-pin`): the
+  revision pinned before and three commits. Two are ours (the bound's title, constant and error name are mwaddip's, as the commit says): one that counts a type's depth as the reference does and
+  refuses the ninth with `TypeDepthExceeded` before reading it, and an earlier one that makes seven of the library's
+  existing tests reach their limit without a type that deep. The third is pull request 1035's commit as its author
+  wrote it. The type commit adds seven tests. With the check removed six fail and the seventh ends the test program;
+  with it moved after the read, or with any one of its twelve nested reads left uncounted, at least one does. The
+  reference (sigmastate 6.0.7) was asked at each boundary the tests hold, for both rules, and answers as the library
+  now does; the 3,400 bytes themselves were not put to it. What the reference refuses at those boundaries the wallet
+  now refuses too: whether the chain holds a box with a type that deep or a collection of that kind was not looked
+  for, and such a box the wallet could no longer read. None of the three commits has been reviewed by sigma-rust's
+  maintainers.
+- *Left.* A tree read on its own, without the size flag, is kept by the library as unparsed on any error, these
+  included, where the reference refuses it (a payee's address is read so); that is the library's rule and was not
+  changed. The runtime's workers still have 2 MB: the deepest expression the library allows (110 levels) parsed on 256
+  KB in a release build, and needs more than 2 MB in a debug build. (Finding 80: that was one shape. Boxes held
+  inside boxes take more, up to a megabyte in a release build, and the workers now have 8 MB.)
+
+**Tests.** `a_transaction_whose_types_nest_thousands_deep_is_refused_on_a_small_stack` (the 3,400 bytes after the
+first, kept as `vectors/transaction-types-nested-deep.bin`, on 256 KB) and
+`a_collection_whose_elements_take_no_bytes_is_refused`: at the old revision the first ends the test program with a
+stack overflow and the second fails, the collection being read. In sigma-rust, seven tests of the type rule; the
+zero-width commit brings its own.
+**Run:** on the manifests and lock files as committed: `cargo tests` (1033 passed), clippy, the format check and
+`cargo audit` clean. sigma-rust's own workspace at 9a59066, all features: 1020 passed, clippy and format clean. The
+four fuzz targets for 600 s each: 1.7 million runs of `signed_bytes`, 43.2 million of box proofs, 11.5 million of peer
+messages, 2.6 million of headers, nothing written to `fuzz/artifacts/` (on the branch as first pushed, which differed
+from 9a59066 in a changelog line and two lines of test helpers and in no line of the library). The rig, one recipe at
+a time with nothing else running: light-wallet, light-overlay, offline-payee and store-forward pass; dishonest-payer
+is inconclusive in its second part, the nodes not reorganising, as in the runs of findings 61 and 72
+(`runs/2026-12-15-fuzz-and-rig-fork-pin.txt`). The parse on a runtime worker and the measurement of stack are in
+this finding only, not in a log.
+**Not run:** the app on a phone; the phone builds, 32-bit or 64-bit (ARM uses the stack differently, and was not
+measured before or after); `serve` itself with a peer sending the bytes; the chain, for boxes either rule refuses.
+
+## 79. The wallet wrote its session id as eight bytes where the reference node writes a number: a mistake copied with the codec it was held to
+
+The wallet's own peer codec (finding 72, `crates/tachys-net/src/wire.rs`) is held by its tests to a copy of another
+node's codec, byte for byte. That copy was of arkadianet/ergo as it stood on 2026-09-07. The node has since reached
+v0.19.0 (2026-12-31), whose changelog lists the box proof the wallet asks for. With the copy moved to v0.19.0, four
+of the eight tests that hold the wallet's codec to it failed. Each difference was
+then read against the reference node's own source (its branch `v6.0.10` at 0053467, which is not a release: the 24
+files read are byte for byte those of the release v6.0.9, and all but `ModifiersSpec.scala` those of v6.0.8; and
+scorex-util's `VLQReader` and `VLQWriter`), which
+is what decides: in five the wallet was wrong with the old copy and was changed; in one the wallet took the new
+copy's rule, which is not the reference's (finding 80 took it back); and in one the new copy is stricter than the
+reference and the wallet was left as it was. (As first written this said five and one, and counted the copy's rule
+with neither: two of the four outside readings of finding 80 said so.)
+
+- *The session id.* A handshake's session feature is the network's four bytes and a `Long`, which the reference
+  writes with `putLong` and reads with `getLong`: ZigZag, then a number of one to ten bytes
+  (`SessionIdPeerFeatureSerializer`). The wallet wrote eight bytes as they stand, and read eight. The reference
+  reads a number from the front of whatever it is given and ignores the rest of a feature, and drops a feature it
+  cannot read (`PeerSpec.scala`), so the handshake was taken all the same. By that rule the eight bytes of a time
+  in nanoseconds, which is what the wallet sends, begin with 0x18 from before the first release until the end of
+  January 2027, and 0x18 is a whole number in itself: 24, which is 12. So every wallet has told every reference
+  node that its session is 12. That is worked from the source and not seen on a node. The reference uses the id to know a connection to itself. The wallet reads a
+  peer's session id and does nothing with it. Nothing here moves money or changes what the wallet believes.
+- *A number.* The reference reads at most ten bytes and drops what the tenth holds above the 64th bit
+  (`getULong`); the wallet refused such a number. An unsigned short there is the number's low 32 bits, which must
+  lie in 0 to 65,535 (`getUShort`); the wallet judged the whole number. A length or a count (`getUIntExact`) was
+  already read as the reference reads it.
+- *A declared address* whose length byte is under four is `getBytes` of a negative count in the reference, and the
+  handshake fails; the wallet read it as an address of no bytes.
+- *A header in sync info* must be under 1,000 bytes (`ErgoSyncInfoSerializer`, `headerBytesCount < MaxHeaderSize`);
+  the wallet took and wrote one of exactly 1,000.
+- *A feature whose bytes are not exactly what the feature is written as* (bytes after its end, a number written
+  longer than need be, a mode cut short) is now kept as it came, as an unknown feature, where the wallet read
+  what it could of it. This is the new copy's rule and not the reference's, which reads such a feature if it can
+  and drops it if not; the reference writes no such bytes, so it changes nothing read from a reference node.
+  (Undone in finding 80: the reference says a later node may add fields to a mode, and those are such bytes.)
+- *Left as it was.* The new copy refuses a modifiers message of a kind it does not know. The reference takes any
+  byte for the kind (`NetworkObjectTypeId.fromByte`), and so does the wallet still. The tests and the fuzz target
+  now say that the copy refuses these and compare the two on the five kinds it knows.
+
+Not gone through (finding 80 went through it): the rest of what the two codecs share with each other and not,
+perhaps, with the reference. Two
+such were seen in passing and not changed: both take a declared address only when its marker byte is 1, and both
+refuse a modifiers message of none, which the reference reads as empty from v6.0.9 on (v6.0.8, which the rig runs,
+refuses it as they do: `require(count > 0)`). The peer messages were otherwise
+compared with the copy only, as before.
+
+*The copy.* `vendor/arkadianet-codec/` is now the three crates at v0.19.0 (15f7c8d). It can no longer be the
+sources alone and unchanged: two manifests name integration tests that are not copied, so those four lines are
+taken out of each, and the unit tests read a page of upstream's documentation, one file of its `tests/` and 37 of
+its test vectors (2.5 MB), which are copied (`NOTICE.md` there has the account). The copy wants a newer Rust than
+the wallet (its `redb` wants 1.90, and upstream says 1.99.0 for the node; it builds and passes here on 1.98.1), so
+CI's oldest-Rust job checks the program and the libraries on 1.89 and no longer their tests. (CI and the release
+build have since moved from 1.98.1 to 1.101.0, and the workspace says 1.99.0 for the copy, as upstream does.) Its
+serializer's tests are built at upstream's optimisation level, without which they overflow an 8 MB stack.
+
+**Tests.** `a_session_id_and_a_number_are_written_and_read_as_the_reference_node_does` (since finding 80,
+`what_the_reference_node_writes_and_reads_is_written_and_read_so`), whose bytes are worked by
+hand from the reference's rules and taken from neither codec. With `wire.rs` as it was and the new copy, it and
+four of the eight older tests in `crates/tachys-net/tests/wire.rs` fail; with the change all nine pass.
+**Run:** in a scratch checkout of this branch: the suite as CI runs it (1275 passed, 1077 of them the copy's own),
+clippy, the format check, `cargo audit` (as before: one allowed warning), `cargo +1.89 check` of the four crates
+without their tests, and the `peer_message` fuzz target for 600 s against the new copy from the corpus already
+gathered: 7.8 million runs, nothing written to `fuzz/artifacts/` (other work shared the machine)
+(`runs/2026-12-31-codec-0.19.txt`). The lines of the reference quoted here were read at v6.0.10 on GitHub.
+**Not run:** a handshake with a reference node or with a v0.19.0 node, on the rig or on a network, before or after;
+the other three fuzz targets (none reads the peer codec); the rig; the app and the phone's library, which hold
+`wire.rs`. That a v0.19.0 node's box proof is one the wallet takes is its changelog's word.
+
+## 80. Four outside readings of findings 78 and 79; what held, and what changed
+
+Before either finding was published, the tree was given to four readers that had none of this project's notes: SubQ's
+`subq-savant-1.5` twice (once the wallet's codec beside the reference node's source for the same messages, 107,000
+tokens of it, with the task finding 79 says was not done; once the whole of the wallet's Rust source with both changes,
+367,000 tokens), and Gemini, Grok and a Claude each with the same tree and one open question: what do you make of
+these changes, and what would you do to improve the repository. Every point that led to a change was checked against the
+code before anything was changed, and where it could be run, run. What follows is what held. What did not hold, and what was
+raised and left, are at the end.
+
+**Money.** (0.0.1 and 0.0.2 have the first two, by their source; not run on them.)
+
+- *Paying again after two payments given up.* A payment given up as "not included" can still confirm, so the next
+  payment spends one of its coins (finding 50). The rule added one coin in all, and none if the selection already held
+  a coin of any payment given up: with two given up, one of them stayed able to confirm beside a payment made in its
+  place, and the payee could be paid twice (Claude). Run: with two given up, the new payment spent a coin of one only.
+  Now it spends a coin of each that could still confirm.
+- *A box id has one spelling.* A box is known by its 32 bytes, and an id was kept as whoever gave it had written it.
+  The id of a box already held, given again in capitals, was proven (the bytes are the same) and kept as a second
+  box: counted twice in the balance, and answered `first_seen: true`, which is what a payee is told to rely on to
+  know a payment from one shown before (SubQ). Run: accepted as new. A node listing a wallet's boxes could do the
+  same with each of them. Ids are now lower case wherever they come in (a receipt, `--ids`, a node's list), each
+  once, and a wallet file that holds a box under two spellings keeps it once. A node's page of more than the 200
+  asked for is cut to 200 and not taken for a full answer.
+- *A carried payment that could not be checked* (a coin of it could not be read, or its spending proofs did not
+  check here) was treated as one that can never be valid: a carrier deleted it, and a wallet it was held for was
+  told its boxes were void. The signing library does not read and run all a node does, and finding 78 made it read
+  less; a script may also hold later and not now. Such a payment is now set aside in `given-up/`, not sent, not
+  deleted and not called void (Claude). The other path, by a node's REST interface, tries a refused payment twenty
+  times before it sets it aside, and does not set aside one held for this wallet (finding 82 corrects what stood
+  here: "did this already").
+- *A policy file that could not be looked at* (a link that leads nowhere) was no policy, and the wallet signed as
+  one without (Gemini). It is now a policy that cannot be read, and nothing is signed.
+
+**What a peer could make the wallet hold or do.**
+
+- *Headers.* A peer asked for headers may answer, for each id asked, with anything up to a whole message of 8 MB,
+  and the loops that fetch headers kept what came for an id they had asked: up to 400 ids a round, so gigabytes
+  (SubQ). The same kind of fault as finding 78, in the wallet's own code. Read, not run at that size. What is kept
+  is now of a header's size, under 1000 bytes, the reference's own bound for a header in a sync message; block
+  sections asked for by id are kept once each and to 16 MB in all. A message that could not be read, or one of no
+  modifiers, also threw away the headers already fetched on that connection; they are kept.
+- *The stack.* Gemini asked what bounds a box held inside a box: a box may hold a box as a
+  constant, in its script or in a register, and that box another. Measured: the library does bound it (it refuses
+  from 55 boxes deep through registers, and through a script's constants from 100 for size and from 109 for
+  depth), but reading to that depth took
+  between a half and one megabyte of stack through scripts in a release build on x86_64, and between two and four
+  in a debug build. So finding 78's "parsed on 256 KB" was true of the shape it tried and not of the costliest,
+  and a runtime worker's 2 MB, where a peer's payment is read, held it with a margin of two in a release build
+  and not at all in a debug one. Workers now have 8 MB (`WORKER_STACK`), as a command's own thread has. Three of
+  the four readers asked for that.
+- *Interlinks* were packed by counting each id over the whole vector again (SubQ). They are counted in one pass now,
+  to the same result.
+- *`serve`* ended, as if its time were up, on the first connection it failed to take (Claude); it goes on. A
+  carried payment was written in place and readable by all: a crash left half a file under the payment's name,
+  which nothing read or replaced. It is written whole and for the owner alone.
+
+**The codec, against the reference node's source** (finding 79's "not gone through"). SubQ went through every
+message; the others found parts of the same. Changed, each on the line of the reference named in the code:
+
+- *The session id* was the clock in nanoseconds: once finding 79 had it written properly, every peer was told this
+  machine's time to the nanosecond. It is random now, as the reference's is.
+- *A feature is read as the reference reads it*: from the front of its bytes, with what follows its last field
+  passed over. Finding 79 had taken the copy's rule instead (only exact bytes are the feature), against which the
+  reference's own source says a later node may add fields to a mode. A mode must be under 512 bytes and of a state
+  the reference knows; its "verifies" byte is a signed one; any byte but nought says a NiPoPoW number follows. The
+  made-up defaults for a mode cut short are gone: the reference drops such a feature, and it is kept as it came.
+- *A declared address* follows any byte but nought, not only 1; it is four bytes or sixteen; its port, and a
+  local address's, is at most 65535. Otherwise the handshake fails, as it does in the reference. The test finding
+  79 added said, under a name that claimed the reference, that an address of no bytes is read: it is not (all
+  four readers).
+- *A modifiers message of none* is read, as none, and its size is counted as the reference counts it (the id and
+  the bytes of each, not the four of its length). *Sync info* of no ids and one byte more is the older form.
+- The largest frame taken stays 8,194,304 bytes; the comment that called that the reference's limit "with room to
+  spare" was wrong (the reference takes twice that) and says so now.
+
+The copy is now known to read otherwise than the reference in ten places (one of them, a modifiers message of none,
+only since the reference's v6.0.9 of 2026-12-28), and each is an exception named in
+`tests/wire.rs` and in the fuzz target, where the wallet is held to the reference instead. Two of the tests' own
+weaknesses the readers named are mended: a message of a kind the copy does not know was passed over without the
+wallet's reading of it being looked at (Grok), and the 64-bit signed numbers were not in the random rounds (Gemini).
+
+**Smaller.** The three crates with no `unsafe` in them now forbid it, where the uncommitted edit of finding 79 had
+taken them out of the workspace's lints (Gemini). A fee summed from a signing request's outputs saturates. The
+README said no forged chain had been run against the wallet and that the in-process build had not been on a phone;
+the roadmap and `docs/android.md` said otherwise, and were right. The roadmap's account of the codec, `SECURITY.md`
+(which releases have finding 78) and two comments on what a panic does on a phone are brought up to date. Finding
+78 said 0.0.3 "is tagged"; it was not yet. Finding 79 miscounted its own differences.
+
+**Did not hold.** That a seed phrase in Japanese is restored wrongly by the app, which joins its words with a plain
+space (Gemini): the signing library normalises a phrase (NFKD) before making the seed, and the wide space
+normalises to the plain one. That the build script does not run again when a source file changes (Gemini): cargo
+watches the whole directory named (cargo's documentation; not tried). That the box-in-box nesting has no bound
+(Gemini): it has, as above. That a tenth number byte saying "more follows" might be read and not refused (SubQ's
+second call, which did not have the source): the reference's loop ends in an error, and its first call confirmed
+it. That the handshake has no mode by default (SubQ): the library's default has none, and the program's is the
+light mode.
+
+**Raised and left**, the readers' word unless it says otherwise:
+
+- *For the maintainer to decide.* The vendored codec should leave the repository (all four, and the roadmap). The
+  pin on a fork should be a tag, or the three commits kept beside it (Grok, Claude). The release job builds and
+  attests with rights it holds while running tests (Claude). The fuzz targets are not built or run by CI (three).
+- *Money and belief, not examined here beyond reading the place.* A box confirmed, undone by a reorganisation and
+  included again keeps its first height, and one spent by this wallet and back after that spend is undone is
+  called new (SubQ). A payment held for this wallet is called void when its inclusion could not be proven, which
+  is also what a node that does not answer looks like (SubQ). The three chain files are written one after another
+  and `tips` takes no lock (SubQ; the roadmap has it). The wallet file does not say which network it is of (SubQ).
+  `sync` and `check` on testnet use mainnet's difficulty rule: `chain_params` sets no earlier rule (Gemini; read
+  here, and so). A proof over the peer protocol may rest on any stored header, where one from a node's REST
+  interface must rest on a recent one (Claude).
+- *Secrets.* Copies of the seed phrase made by this project's own code are dropped without being wiped, against
+  what `docs/json.md` says (SubQ, Gemini). 128,000 rounds for a password is the node's number and under what is
+  now advised (Claude). On Android 12 and later a device-to-device transfer can carry the wallet file (Gemini).
+- *A node or a peer.* A node's address is looked up once to see that it leads outside and again to connect
+  (Gemini). `--relay-proofs` and the box of carried payments have no limit per peer, and `given-up/` none at all
+  (SubQ, Claude). A first run's linking is bounded by time and not by headers (SubQ). A relay with `--follow-state`
+  stops linking after a gap of twelve blocks (Claude).
+- *The code.* Decisions that rest on a result's words, "not included" among them (Claude). `tips` is one function
+  of 580 lines.
+
+**Tests.** `a_payment_after_two_given_up_spends_a_coin_of_each`,
+`a_receipt_in_capitals_is_the_same_box_and_not_a_new_payment`, `a_box_id_has_one_spelling_however_it_was_given`,
+`a_policy_that_cannot_be_followed_is_a_policy_and_not_none`,
+`an_answer_too_large_for_a_header_is_not_kept_and_a_bad_message_loses_nothing`,
+`boxes_nested_in_boxes_are_refused_at_the_librarys_depth_on_a_workers_stack`,
+`interlinks_are_packed_as_the_node_packs_them`, and
+`what_the_reference_node_writes_and_reads_is_written_and_read_so` (finding 79's test, now of every rule above, in
+bytes worked by hand). The first two were run against the code as it was and fail there; the sixth, read on 2 MB in a
+debug build, ends the test program. `serve` after a failed connection and the page of more than 200 have no test of
+their own; the carried payment that did not pass its check, and how a parcel is written, are in the rig's
+store-forward recipe and in no test.
+**Run:** the suite as CI runs it, on 1.98.1 (which CI pinned then) and on 1.101.0: 1282 passed on each, none failed (1077 of them the copy's own, 205 the wallet's, which were 198); clippy and the
+format check on both; `cargo +1.89 check` of the four crates; the phone profile builds; `cargo audit` as before.
+The `peer_message` fuzz target against the copy, with the exceptions: 10.6 million runs in 600 s, nothing written
+to `fuzz/artifacts/`. The rig, one recipe at a time with nothing else running, on two v6.0.8 nodes: light-wallet
+passes, and the nodes' logs show each of the wallet's handshakes read (18 and 7) and none refused; store-forward
+passes, the payment with a broken proof refused, not sent, and set aside as a file for its owner alone
+(`runs/2026-12-31-four-readings.txt`, with the stack measurements and the readers' models). The readers' answers
+are kept outside this repository.
+*Seen on the rig and left.* Node B penalised node A for passing on the wallet's own payment: its boxes are written
+as made at the height the wallet's proof stood at, 32, and B had applied blocks to 29 ("creationHeight not exceeding
+block height", "32 <= 30": a node checks against the block that would come next). The rig makes a block every two
+seconds, and B was three behind. The same penalty is in the run
+log of 2026-11-15, at a step where only node A's own wallet had paid, cut off before its reason.
+**Not run:** the rig's other three recipes; the other three fuzz targets; the app, a phone, a stack on ARM; a node
+other than the v6.0.8 jars (the codec was read against v6.0.10's source; v0.19.0 of the node the copy comes from
+was not tried); a peer answering a header request with megabytes (the test sends a hundred kilobytes); the session
+id as a node reads it, which no log here shows; and everything above that says read, not run.
+
+## 81. A payment written at the newest header's height was refused by a node that had not applied that block yet
+
+Before 0.0.3 the rest of what finding 80 lists as not run was run on its code: the other three fuzz targets, a
+phone, and the rig's other three recipes. Two recipes passed. The third, dishonest-payer, failed, and not by the
+rig's fault that had left it inconclusive before.
+
+**What was wrong.** Every box of a transaction the wallet built, the change and the fee too, was written as made at
+the height of the wallet's newest header (`send.rs`, `chain[0].height`). The reference node takes a transaction only
+if none of its boxes claims a height above the block it would go into, and it means the blocks it has applied, not
+the headers it holds ("Transaction outputs should have creationHeight not exceeding block height"). A node holds a
+header before it has applied the block: for a moment after every block, and for longer when it is slow. Finding 80
+saw this as a penalty between two nodes, and left it. In the recipe the second copy's payment was written at 64 when
+node B had applied blocks to 61 (the rig makes a block every two seconds), and B answered it with 400, "64 <= 62 is
+not true": a node checks a payment against the block that would come next. The payment that was to be the double
+spend was never made.
+
+**What changed.** A transaction's boxes are written as made `MADE_BEHIND`, four, blocks under the newest header
+(`made_height`), and never under the newest of the coins it spends: the chain refuses that as well ("Creation height
+of any output should be not less than" the inputs'), and a node that holds those coins is past their height. It is
+set in one place, after the coins are chosen, for every command that builds a transaction: `send` (signed now,
+signed to hand over, or written as a signing request), `consolidate`, `burn`, and a token fee and its offer. A node
+up to five blocks behind its own headers now takes the payment: ten minutes on mainnet. Four is a choice, not a
+measurement; B was three behind in each case logged here (64 against 61, 32 against 29, 22 against 19).
+
+What it costs: storage rent runs from the height written, so a box the wallet makes reads four blocks older than it
+is, eight minutes in four years. A script that asked for its box to be written at the height it is spent at would
+refuse such a payment; the wallet pays into none of its own accord. The token-fee contract (EIP-31) is not known to
+ask anything of a height, and a payment with a token fee was not made with the new heights, on the rig or anywhere.
+
+**Seen beside it, and left.**
+
+- *A payment of the reference node's own wallet is refused the same way.* In the light-wallet recipe node A's own
+  wallet pays 0.5 ERG, and
+  node B penalises node A for passing that payment on ("22 <= 20"). It was seen with the change above, and the
+  run log of 2026-11-15 has it without. That is between two reference nodes and none of the wallet's doing. The
+  other case finding 80 names, the wallet's own payment, is gone.
+- *Why everything after the refusal failed too.* The recipe waited two minutes for the payment that was never made,
+  and so came to height 128 with wallets still to start. The node's devnet settings put the difficulty from 1 to 32
+  at height 128 (`version2ActivationHeight = 128`, `version2ActivationDifficultyHex = "20"`, in the jar's
+  `devnet.conf`), which is not the first block of one of its epochs of sixteen. The wallet takes a change of
+  difficulty only there, so a wallet that links across 128 refuses the chain (`UnsteadyDifficulty`): a first run
+  could link 119 headers from the checkpoint at 8 and no more, at every try. A wallet that already holds a tip and
+  next looks when the chain is well past 128 does not meet it, which is how the recipe had always passed that
+  height, and did again with the change. On mainnet that height is 417,792, far under any checkpoint a release
+  carries, and testnet's settings never reach theirs (2,147,483,647). The recipes are as they were.
+- *The recipe's second part is inconclusive again*, with the change: the nodes did not reorganise after being
+  joined, the rig's fault the roadmap names, as on 2026-12-15 and 2026-11-23. What the wallet does when a confirmed
+  payment is undone has still not been seen on the rig.
+- *On the phone*, an address field holding something that is no address is answered on the screen with
+  "--address is not a mainnet address": a sentence that names a command-line option. And
+  `./gradlew --offline assembleRelease` fails on the build machine where `assembleDebug` does not (a library the
+  release variant needs was not in Gradle's offline cache); without `--offline` it builds.
+
+**Tests.** `a_payment_is_written_as_made_a_few_blocks_under_the_newest_header_so_a_node_behind_takes_it`,
+`a_payment_is_never_written_as_made_before_a_coin_it_spends` (a coin made at the newest header's height, and one
+made the block before) and `the_height_a_payment_is_written_at_is_under_the_newest_header_and_not_under_a_coin_spent`.
+Two tests of storage rent said a renewed box is written at the newest header's height, and now say four under it.
+With `made_height` made to answer as the code did before, those five fail and the wallet's other 79 pass.
+**Run** (`runs/2026-12-31-before-0.0.3.txt`): on 612b68c, before the change: `box_proof` 40.7 million runs,
+`signed_bytes` 4.8 million, `header` 2.1 million, 600 s each, nothing written to `fuzz/artifacts/` (`peer_message`
+is finding 80's). On a Galaxy Note 2 (Android 7.1.2, 32-bit), mainnet: the core as a program agreed a tip with six
+peers, two of them Rust nodes (`ergo-rust 6.0.7`, `ergo-rust/0.18.3 6.0.9`) and four the reference, linked 12,803
+headers from the checkpoint in 109 s, and proved six boxes of a recent block against that tip (four unspent, two
+absent), the build machine giving the same tip and the same verdict; the app, as the copy that installs beside the
+real one, started, synced, took a read-only wallet for an empty address and showed its balance as proven, with no
+fatal line in the phone's log. The rig, one recipe at a time with nothing else running, on the two v6.0.8 jars:
+light-overlay and offline-payee pass; dishonest-payer fails as above. With the change: the suite as CI runs it on
+1.101.0, 1285 passed, none failed (208 of them the wallet's); clippy and the format check; `cargo +1.89 check` of
+the four crates. The rig again, all five: light-wallet, store-forward, light-overlay and offline-payee pass;
+dishonest-payer's first part runs through, node B taking the second copy's payment, and its second part is
+inconclusive. In the nodes' logs of those five runs no payment of the wallet's is refused for its height.
+**Not run:** the change on a phone, or on mainnet: no payment was made anywhere but the rig. A payment with a token
+fee. A node more than five blocks behind, which refuses as before. The fuzz targets after the change (it touches no
+reader of bytes). The 64-bit app on any phone; a wallet with boxes in the app's screens (the six boxes were proven
+by the program); the screen-lock prompts. Rust 1.98.1, which CI no longer pins. A node other than the v6.0.8 jars.
+
+## 82. Five readings before 0.0.3 of findings 78 to 81 and their code; what held, and what changed
+
+Finding 80's own changes, the move to Rust 1.101.0 and finding 81 had been read by nobody but their author. Before
+0.0.3 they were read five ways. Two were runs of the model that wrote them, each given the tree and none of this
+project's notes: one read the code alone and wrote its verdicts before it saw what the findings say of it; one held
+the findings, the run logs, the commit messages and the documents to their sources. Then the tree with what those two
+had changed was given to Grok, to Gemini and to a Claude with no context, asked only to review it as before a
+release. What follows is what held and what changed. The reports and answers are kept outside this repository.
+
+**Money.**
+
+- *A payment given up could still confirm beside one made in its place* (the Claude with no context). Finding 50's
+  rule is that the next payment spends a coin of every payment given up, so that of each of them and it only one can
+  confirm; finding 80 made it a coin of each. It looked for those coins among the ones the wallet can spend, and a
+  payment given up that had none there was taken for dead. It is not dead while a payment that still waits holds its
+  coin: the waiting one may never confirm. So: A to a payee is given up; B, to another, spends A's coin and waits; a
+  payment made then to A's payee found no coin of A to spend and was built from others, and it and A could both
+  confirm. Read, not run. Now nothing is signed while every coin of a payment given up is held by payments that still
+  wait; the refusal names the payment and says to pay after a block. `docs/agents.md` said "paying again is therefore
+  safe" and now says when it is refused.
+- *A box named twice* (the reader of the code, run). `tachys boxes --ids` proved and counted a box once for each time
+  it was named, in any spelling: `--ids ID,ID` answered two boxes and twice the value, and with `--address` a node
+  that listed a box twice did the same. Finding 80 says ids are in one spelling "wherever they come in"; they were
+  not there. Each is now taken once.
+- *`wallet receive --pools --ids`* asked the pools before the ids were respelt, so a payment a node held was answered
+  absent when its id was given in capitals (the same reader, run). The ids are respelt where they are read.
+- *A page of a node's list with an entry that is no id* came out shorter by that entry, so it was taken for the last
+  page and the list for everything. A page is now as long as the node made it, and a list with such an entry is not
+  taken for everything.
+- *A carried payment that could not be checked* was set aside whatever the proof it was checked against. On a proof
+  from above the tip the peers agree on, which settles nothing, it is now kept and tried again (Gemini, and the two
+  Claudes).
+
+**The text**, held to its sources:
+
+- *"v6.0.10" is a branch of the reference node, not a release* (its newest are v6.0.9, and v6.1.9 as a pre-release).
+  The 24 files of it that findings 79 and 80 cite are byte for byte those of v6.0.9, so what is quoted stands; one
+  rule is not v6.0.8's, which refuses a modifiers message of none. So of the ten places where the copy reads
+  otherwise than the reference, that one is so only since v6.0.9, and the rig's v6.0.8 nodes refuse it as the copy
+  does. Findings 79 and 80 and the roadmap now say which.
+- *sigma-rust's pull request 1035* was called not reviewed. This project's maintainer reviewed it on 2026-11-28;
+  no maintainer of that library has. Finding 78 and the roadmap now say that, and that the bound's title, constant
+  and error name are mwaddip's.
+- *`SECURITY.md` told a user of 0.0.1 or 0.0.2 of the crash and not of the two faults with money* that finding 80
+  changed, which both releases have by their source. It does now.
+- *The roadmap and the README* still said the fuzz had found nothing but box proofs. Finding 78 is a fuzz find.
+- *The tests want Rust 1.99 or newer* since the copy moved, and only the manifests said so. The README, the
+  contributors' notes and `AGENTS.md` now do. The program builds with 1.89 as before.
+- *The node's answer was read two ways.* A node checks a payment against the block that would come next, so "32 <=
+  30" is a node that has applied 29: findings 80 and 81 now both read it so, and the node behind was three blocks
+  behind in each case logged, not "two and three".
+- *Finding 80 said the REST path already set aside a carried payment it could not check.* It tries it twenty times
+  first, and does not set aside one held for this wallet.
+- *`docs/json.md` said in one place that `outbox` voids a payment whose signatures fail*, and in another that it does
+  not (Gemini); it does not. `docs/android.md` said a release build with no key named is signed with the debug key;
+  it is refused, but for the copy that installs beside the app (the Claude with no context).
+- *Three comments said more than the code.* The comment on `check_parcel` stood on the type beside it, and said every
+  refusal for good means the payment can be dropped. The limit on a modifiers message was called four times the
+  reference's largest, and is the reference's own ceiling (four times its `maxMessageSize`). The fuzz target lets
+  through a window of 64 bytes under that ceiling, which its comment called the last four.
+- *Two measurements of finding 80 were made again and differ.* With the shape the committed test builds, boxes held
+  in a script's constants are read to 86 deep and refused for size from 87, not from 100: the earlier figure was of
+  another shape, which is not in the tree. And in a debug build a script of 110 nested expressions took more stack
+  (4.9 MiB) than boxes inside boxes (3.5 through registers, 2.4 through a script), so boxes are the costliest shape
+  found in a release build only. The 8 MiB the wallet gives a thread holds all of it. These are the first reader's
+  runs on x86_64 and were not repeated.
+
+**Changed by finding 80 and not said there** (the reader of the code): `tips` no longer turns to the next peer that
+pushed the same tip when the first answers with a message that cannot be read, and treats that peer as one that did
+not answer; fetching the headers that link a tip is tried four times after such a message; a policy file that
+cannot be read also stops `wallet mnemonic` and makes `setup` answer that the wallet cannot pay. And one thing
+finding 81 costs that it does not say (the Claude with no context, by inference): a payment whose boxes are all
+written four blocks under the tip can be told from other wallets' in the chain.
+
+**What did not hold.** Grok called the wallet's limit on a modifiers message 194,304 bytes above the reference's:
+`2_048_576 * 4` is 8,194,304, which is the reference's number, and its own sum was wrong. What it said of the
+comment beside it held, and is above.
+
+**Raised and left**, the readers' word:
+
+- A carried payment set aside because it could not be checked, on a proof that settles, is not offered to a node
+  again, also when it is held for this wallet; `accept` goes on answering `not_yet` for its box with nothing to say
+  it was refused. No test reaches that case. Over the peer protocol, stored bytes that do not read as a transaction
+  are deleted, where the REST path sets them aside; and a carrier deletes a payment one of whose coins is absent at
+  a settled height.
+- The new refusal is answered in words: `pay` gives it the code of a failure and not `not_yet`.
+- A file left half written in the outbox by a crash holds one of its eight places. Sums of a wallet's held coins and
+  of `boxes` are added without a check for overflow, as the one in a signing request was before finding 80. Only the
+  boxes a wallet file holds are respelt, not the ids it expects, has given up or has seen undone, and where a file
+  held one box under two spellings the record in capitals is dropped without its fields being compared. Asking a
+  peer for one section twice waits the whole time allowed (no command does). Threads of 8 MiB on a 32-bit phone were
+  run one call at a time, not side by side. The headers a peer sent are kept when a message of it cannot be read,
+  and still lost when the connection drops.
+- The fuzz target's exception for a feature the copy keeps as unknown is wider than the three cases its comment
+  names (Grok); the tests in `tests/wire.rs`, in bytes worked by hand, are what holds the wallet there.
+- *Seen on testnet and left.* With the checkpoint of 2026-12-14 no tip is heard on testnet: its difficulty fell from
+  2,491 at the checkpoint to 1 within two weeks, under the floor the checkpoint sets (a 1024th of its own: 2). The
+  build of 2026-12-15 does the same. A checkpoint taken after the fall sets no such floor, and does not bring
+  testnet back. Run with the checkpoints this release carries (testnet at 704509, taken 2027-01-01): a first run
+  links 1,915 headers to the checkpoint and refuses the tip as `below_pace`. Since 2026-12-22 testnet has made 325 to
+  375 blocks a day at difficulty 1, by its well-known node; its pace is 1,920 a day, and a first run wants half of
+  that since the checkpoint (finding 55). So an install with no chain kept cannot use testnet with this checkpoint
+  while that lasts, nor with any taken since the pace fell. The rule is as it was.
+
+**Tests:** three new: `nothing_is_paid_while_a_payment_given_up_has_its_only_coins_in_one_that_still_waits`,
+`a_box_named_twice_or_again_in_capitals_on_a_command_line_is_one_box` and
+`a_page_of_a_nodes_list_is_as_long_as_the_node_made_it_whatever_is_left_out_of_it`. Each is of the function that
+decides, not of the command around it.
+**Run** (`runs/2027-01-01-readings-before-0.0.3.txt`): the suite as CI runs it, on 1.101.0: 1288 passed, 0 failed, 7
+ignored. Clippy with `-D warnings` and the format check are clean; the four crates check on Rust 1.89; the fuzz
+crate type-checks. `cargo audit` exits 0 with one warning it allows (RUSTSEC-2026-0543, `chrono` unmaintained). The
+rig, one recipe at a time on the two v6.0.8 jars: light-wallet and store-forward pass on the code as committed. An
+earlier run of light-wallet, started twenty seconds after a build, failed: the second node was four blocks behind
+the first, and the wallet would not pay from a box not yet under a tip the two agreed on. Run again with the machine
+idle it passed. On mainnet from the build machine the program agreed a tip with five peers (two of them Rust nodes),
+linked some 13,000 headers from the checkpoint, and was sent a NiPoPoW proof by nine, each refused for its age
+alone: the proof the nodes keep ends under the checkpoint.
+**Not run:** the new refusal through `send`, with a wallet file that holds a payment given up and one waiting: the
+test is of the function. `boxes` and `receive --pools` end to end after the change (the reader ran them before it).
+The case of a carried payment that could not be checked, on the rig or in a test. The fuzz targets after these
+changes, which alter no reader of a peer's bytes. A phone. The rig's other three recipes (run on finding 81's code).
+The readers' own measurements. Rust 1.98.1.

@@ -6,15 +6,6 @@ fn addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), port)
 }
 
-/// Trusted IPs are no-op for `penalize`. Even a permanent penalty must
-/// not transition a trusted peer to `Banned` or remove it from the
-/// peer table. Logged at info level; behavior matches Scala's
-/// always-reconnect treatment of operator-supplied `knownPeers`.
-/// `peers_for_sharing` must rotate the returned subset across calls so
-/// every recipient of a `Peers` reply doesn't see the same prefix.
-/// Mirrors Scala `PeerManager.scala`'s `Random.shuffle` intent —
-/// without it, the gossip share is deterministic per-process and one
-/// well-connected peer gets propagated more than others.
 /// Inbound peers connect from an ephemeral client port; their listening
 /// port is carried in the declared address. Verify that handshake
 /// completion records the declared (listening) socket in
@@ -206,6 +197,132 @@ fn per_subnet_limit_enforced() {
     mgr.register_outbound(addr(10, 0, 0, 3, 9030), now).unwrap();
     let result = mgr.register_outbound(addr(10, 0, 0, 4, 9030), now);
     assert_eq!(result, Err(ConnectError::PerSubnetLimitReached));
+}
+
+#[test]
+fn ipv6_group_caps_mixed_directions_and_handshake_slots() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    let v6 = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 9030);
+    let first = v6("2001:4860:1234:1::1");
+    mgr.register_inbound(first, now).unwrap();
+    mgr.mark_tcp_connected(&first);
+    mgr.complete_handshake(&first, spec(), None, now).unwrap();
+    mgr.register_outbound(v6("2001:4860:1234:2::2"), now)
+        .unwrap();
+    mgr.register_inbound(v6("2001:4860:1234:ffff::3"), now)
+        .unwrap();
+    let fourth = v6("2001:4860:1234:3::4");
+    assert_eq!(
+        mgr.register_inbound(fourth, now),
+        Err(ConnectError::PerSubnetLimitReached)
+    );
+    assert_eq!(
+        mgr.register_outbound(fourth, now),
+        Err(ConnectError::PerSubnetLimitReached)
+    );
+    mgr.register_outbound(v6("2001:4860:1235::1"), now).unwrap();
+    mgr.disconnect(&first);
+    mgr.register_inbound(fourth, now).unwrap();
+}
+
+#[test]
+fn ipv6_per_ip_cap_counts_other_ports_after_handshake() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    let first: SocketAddr = "[2001:4860:1234::1]:9030".parse().unwrap();
+    mgr.register_outbound(first, now).unwrap();
+    mgr.mark_tcp_connected(&first);
+    mgr.complete_handshake(&first, spec(), None, now).unwrap();
+    let second = SocketAddr::new(first.ip(), 9031);
+    assert_eq!(
+        mgr.register_inbound(second, now),
+        Err(ConnectError::PerIpLimitReached)
+    );
+}
+
+#[test]
+fn ipv4_mapped_and_native_forms_share_ip_and_group_limits() {
+    let now = Instant::now();
+    let native = addr(100, 200, 1, 1, 9030);
+    let mapped = SocketAddr::new(Ipv4Addr::new(100, 200, 1, 1).to_ipv6_mapped().into(), 9031);
+    for (first, second) in [(native, mapped), (mapped, native)] {
+        let mut mgr = PeerManager::new(1);
+        mgr.register_outbound(first, now).unwrap();
+        assert_eq!(
+            mgr.register_inbound(second, now),
+            Err(ConnectError::PerIpLimitReached)
+        );
+    }
+    let mut mgr = PeerManager::new(1);
+    mgr.register_outbound(mapped, now).unwrap();
+    mgr.register_inbound(addr(100, 200, 2, 2, 9030), now)
+        .unwrap();
+    mgr.register_outbound(addr(100, 200, 3, 3, 9030), now)
+        .unwrap();
+    let fourth = SocketAddr::new(Ipv4Addr::new(100, 200, 4, 4).to_ipv6_mapped().into(), 9030);
+    assert_eq!(
+        mgr.register_inbound(fourth, now),
+        Err(ConnectError::PerSubnetLimitReached)
+    );
+}
+
+#[test]
+fn ipv6_saturated_group_is_filtered_before_dial() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    for suffix in 1..=3 {
+        let peer: SocketAddr = format!("[2001:4860:1234:{suffix}::1]:9030")
+            .parse()
+            .unwrap();
+        mgr.register_outbound(peer, now).unwrap();
+    }
+    let fourth: SocketAddr = "[2001:4860:1234:4::1]:9030".parse().unwrap();
+    let diverse: SocketAddr = "[2001:4860:1235::1]:9030".parse().unwrap();
+    mgr.add_known_address(fourth, PeerOrigin::Seed);
+    mgr.add_known_address(diverse, PeerOrigin::Seed);
+    assert_eq!(mgr.addresses_to_connect(now, 10), vec![diverse]);
+}
+
+#[test]
+fn restored_mapped_bans_preserve_strongest_native_identity() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    let native = addr(100, 200, 1, 1, 9030);
+    let mapped = SocketAddr::new(Ipv4Addr::new(100, 200, 1, 1).to_ipv6_mapped().into(), 9031);
+    mgr.restore_ban(mapped.ip(), now + Duration::from_secs(100), 3);
+    mgr.restore_ban(native.ip(), now + Duration::from_secs(10), 1);
+    for peer in [native, mapped] {
+        assert!(mgr.is_banned(&peer, now + Duration::from_secs(50)));
+        assert_eq!(mgr.register_inbound(peer, now), Err(ConnectError::Banned));
+    }
+    assert_eq!(mgr.currently_banned_ips(now), vec![native.ip()]);
+}
+
+#[test]
+fn version_rejection_bans_mapped_and_native_sibling_connections() {
+    let mut mgr = PeerManager::new_with_limits(
+        1,
+        PeerLimits {
+            per_ip_limit: 4,
+            ..Default::default()
+        },
+    );
+    let now = Instant::now();
+    let native = addr(100, 200, 1, 1, 9030);
+    let mapped = SocketAddr::new(Ipv4Addr::new(100, 200, 1, 1).to_ipv6_mapped().into(), 9031);
+    for peer in [native, mapped] {
+        mgr.register_inbound(peer, now).unwrap();
+        mgr.mark_tcp_connected(&peer);
+    }
+    let old = PeerSpec {
+        version: crate::handshake::Version::INITIAL,
+        ..spec()
+    };
+    assert!(mgr.complete_handshake(&mapped, old, None, now).is_err());
+    assert_eq!(mgr.peer_count(), 0);
+    assert!(mgr.is_banned(&native, now));
+    assert!(mgr.is_banned(&mapped, now));
 }
 
 #[test]
@@ -856,6 +973,44 @@ fn version_too_old_frees_slot_and_bans() {
     // Permanently banned
     assert!(mgr.is_banned(&a, now));
     assert!(mgr.is_banned(&a, now + Duration::from_secs(86400))); // still banned after 24h
+}
+
+#[test]
+fn version_ban_removes_other_ports_and_pending_handshakes() {
+    let mut mgr = PeerManager::new_with_limits(
+        1,
+        PeerLimits {
+            per_ip_limit: 4,
+            per_subnet_limit: 8,
+            ..Default::default()
+        },
+    );
+    let now = Instant::now();
+    let a = addr(10, 0, 0, 1, 9030);
+    let sibling = addr(10, 0, 0, 1, 9031);
+    let pending = addr(10, 0, 0, 1, 9032);
+    let other = addr(10, 0, 1, 1, 9030);
+    for peer in [a, sibling, other] {
+        mgr.register_inbound(peer, now).unwrap();
+        mgr.mark_tcp_connected(&peer);
+    }
+    mgr.complete_handshake(&sibling, spec(), None, now).unwrap();
+    mgr.complete_handshake(&other, spec(), None, now).unwrap();
+    mgr.register_inbound(pending, now).unwrap();
+    let old = PeerSpec {
+        version: crate::handshake::Version {
+            major: 3,
+            minor: 0,
+            patch: 0,
+        },
+        ..spec()
+    };
+    assert!(mgr.complete_handshake(&a, old, None, now).is_err());
+    for peer in [a, sibling, pending] {
+        assert!(mgr.get(&peer).is_none());
+        assert!(mgr.is_banned(&peer, now));
+    }
+    assert!(mgr.get(&other).is_some());
 }
 
 #[test]
@@ -1581,11 +1736,11 @@ fn ban_cap_evicts_soonest_expiring_first_and_keeps_recent() {
     // One long-lived (permanent) ban among many short ones: under cap
     // pressure the short-lived entries must evict first.
     mgr.record_ban(addr_of([9, 9, 9, 9]), now, true);
-    for i in 0..MAX_BANS - 1 {
+    for i in 0..MAX_BANS - OPERATOR_BAN_RESERVE - 1 {
         let octets = [(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, 1, 1];
         mgr.record_ban(addr_of(octets), now, false);
     }
-    assert_eq!(mgr.bans.len(), MAX_BANS);
+    assert_eq!(mgr.bans.len(), MAX_BANS - OPERATOR_BAN_RESERVE);
 
     // Five more: cap pressure evicts five soonest-expiring entries.
     for i in 0..5 {
@@ -1595,7 +1750,11 @@ fn ban_cap_evicts_soonest_expiring_first_and_keeps_recent() {
             now + Duration::from_secs(i as u64 * 60),
             false,
         );
-        assert_eq!(mgr.bans.len(), MAX_BANS, "cap must hold after insert {i}");
+        assert_eq!(
+            mgr.bans.len(),
+            MAX_BANS - OPERATOR_BAN_RESERVE,
+            "cap must hold after insert {i}"
+        );
         assert!(
             mgr.bans.contains_key(&IpAddr::from([9, 9, 9, 9])),
             "the farthest-expiring (permanent) ban must never be the eviction victim"
@@ -2192,4 +2351,272 @@ fn outbound_handshake_rotated_declared_addresses_never_earn_outbound_provenance(
             "rotation {i}: an unreached declared address must not earn outbound provenance",
         );
     }
+}
+
+// ----- starvation recovery -----
+
+fn recovery_known(index: u8, now: Instant) -> KnownPeer {
+    KnownPeer {
+        addr: addr(40 + index, 1, 1, 1, 1),
+        origin: PeerOrigin::Gossip,
+        last_seen: None,
+        consecutive_failures: 5,
+        last_failure: Some(now),
+    }
+}
+
+#[test]
+fn recovery_selection_orders_priorities_and_caps_batch_at_four() {
+    let now = Instant::now();
+    let mut mgr = PeerManager::new(1);
+    let mut peers: Vec<_> = (0..7).map(|i| recovery_known(i, now)).collect();
+    peers[0].origin = PeerOrigin::Seed;
+    peers[1].last_seen = Some(now);
+    peers[2].consecutive_failures = 3;
+    peers[3].last_failure = Some(now - Duration::from_secs(10));
+    // Deliberately insert in reverse priority order.
+    for peer in peers.iter().rev() {
+        mgr.restore_known_peer(peer.clone());
+    }
+    assert_eq!(
+        mgr.addresses_for_recovery(now, 32, 0),
+        peers[..4].iter().map(|p| p.addr).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn recovery_batches_sweep_every_address_even_with_distinct_priorities() {
+    // Real failures land at different times and counts, so priorities rarely
+    // tie. Recovery failures do not change them, so a selection that only
+    // rotated ties would retry the same four (possibly dead) addresses
+    // forever. Successive batches must instead sweep the whole order.
+    let now = Instant::now();
+    let mut mgr = PeerManager::new(1);
+    let peers: Vec<_> = (0..10)
+        .map(|i| {
+            let mut peer = recovery_known(i, now);
+            peer.consecutive_failures = 1 + u32::from(i);
+            peer
+        })
+        .collect();
+    for peer in &peers {
+        mgr.restore_known_peer(peer.clone());
+    }
+    let order: Vec<_> = peers.iter().map(|p| p.addr).collect();
+    assert_eq!(mgr.addresses_for_recovery(now, 4, 0), order[..4]);
+    assert_eq!(mgr.addresses_for_recovery(now, 4, 1), order[4..8]);
+    assert_eq!(
+        mgr.addresses_for_recovery(now, 4, 2),
+        [order[8], order[9], order[0], order[1]]
+    );
+}
+
+#[test]
+fn recovery_selection_excludes_operator_automatic_bans_and_inflight_dials() {
+    let (mut mgr, _book, _dir) = mgr_with_book();
+    let now = Instant::now();
+    let peers: Vec<_> = (0..6).map(|i| recovery_known(i, now)).collect();
+    for peer in &peers {
+        mgr.restore_known_peer(peer.clone());
+    }
+    mgr.operator_ban(peers[0].addr.ip(), Duration::from_secs(60), now)
+        .unwrap();
+    mgr.record_ban(peers[1].addr.ip(), now, false);
+    mgr.register_outbound(peers[2].addr, now).unwrap();
+    mgr.register_outbound(peers[3].addr, now).unwrap();
+    mgr.mark_tcp_connected(&peers[3].addr);
+    assert_eq!(
+        mgr.addresses_for_recovery(now, 32, 0),
+        vec![peers[4].addr, peers[5].addr]
+    );
+}
+
+#[test]
+fn recovery_selection_stops_with_a_connected_peer_or_normal_candidate() {
+    let now = Instant::now();
+    let mut mgr = PeerManager::new(1);
+    let known = recovery_known(0, now);
+    mgr.restore_known_peer(known.clone());
+    let connected = recovery_known(1, now).addr;
+    mgr.register_outbound(connected, now).unwrap();
+    mgr.mark_tcp_connected(&connected);
+    mgr.complete_handshake(&connected, spec_with_declared(None), None, now)
+        .unwrap();
+    assert!(mgr.addresses_for_recovery(now, 4, 0).is_empty());
+    mgr.disconnect(&connected);
+    mgr.add_known_address(recovery_known(2, now).addr, PeerOrigin::Seed);
+    assert!(mgr.addresses_for_recovery(now, 4, 0).is_empty());
+}
+
+#[test]
+fn recovery_selection_respects_capacity_target_and_routability() {
+    let now = Instant::now();
+    let mut mgr = PeerManager::new_with_limits(
+        1,
+        PeerLimits {
+            target_outbound: 2,
+            max_connections: 2,
+            ..PeerLimits::default()
+        },
+    );
+    for i in 0..6 {
+        mgr.restore_known_peer(recovery_known(i, now));
+    }
+    let mut local = recovery_known(7, now);
+    local.addr = addr(127, 0, 0, 1, 1);
+    mgr.restore_known_peer(local.clone());
+    let batch = mgr.addresses_for_recovery(now, 32, 0);
+    assert_eq!(batch.len(), 2);
+    assert!(!batch.contains(&local.addr));
+    for addr in batch {
+        mgr.register_recovery_outbound(addr, now).unwrap();
+    }
+    assert!(mgr.addresses_for_recovery(now, 4, 0).is_empty());
+    assert_eq!(
+        mgr.register_recovery_outbound(recovery_known(6, now).addr, now),
+        Err(ConnectError::TooManyConnections)
+    );
+}
+
+#[test]
+fn recovery_failure_preserves_memory_and_persisted_backoff() {
+    let (mut mgr, book, _dir) = mgr_with_book();
+    let now = Instant::now();
+    let addr = recovery_known(0, now).addr;
+    mgr.add_known_address(addr, PeerOrigin::Seed);
+    for _ in 0..5 {
+        mgr.mark_dial_failed(&addr, now);
+    }
+    let before = book.load_all(false).unwrap().peers.remove(0);
+    mgr.register_recovery_outbound(addr, now).unwrap();
+    mgr.disconnect(&addr);
+    mgr.mark_dial_failed(&addr, now + Duration::from_secs(1));
+    // A late failure event after eviction belongs to the same attempt.
+    mgr.mark_dial_failed(&addr, now + Duration::from_secs(2));
+    let memory = mgr.known_addresses.iter().find(|k| k.addr == addr).unwrap();
+    assert_eq!(memory.consecutive_failures, 5);
+    assert_eq!(memory.last_failure, Some(now));
+    let after = book.load_all(false).unwrap().peers.remove(0);
+    assert_eq!(after.consecutive_failures, before.consecutive_failures);
+    assert_eq!(after.last_failure, before.last_failure);
+    // Ordinary subsequent dials still escalate normally.
+    mgr.register_outbound(addr, now).unwrap();
+    mgr.disconnect(&addr);
+    mgr.mark_dial_failed(&addr, now);
+    assert_eq!(
+        book.load_all(false).unwrap().peers[0].consecutive_failures,
+        6
+    );
+}
+
+#[test]
+fn recovery_success_clears_memory_and_persisted_backoff() {
+    let (mut mgr, book, _dir) = mgr_with_book();
+    let now = Instant::now();
+    let addr = recovery_known(0, now).addr;
+    mgr.add_known_address(addr, PeerOrigin::Seed);
+    for _ in 0..5 {
+        mgr.mark_dial_failed(&addr, now);
+    }
+    let batch = mgr.addresses_for_recovery(now, 4, 0);
+    assert_eq!(batch, vec![addr]);
+    mgr.register_recovery_outbound(batch[0], now).unwrap();
+    mgr.mark_tcp_connected(&addr);
+    mgr.complete_handshake(&addr, spec_with_declared(None), None, now)
+        .unwrap();
+    mgr.mark_dial_succeeded(&addr, now);
+    mgr.disconnect(&addr);
+    let memory = mgr.known_addresses.iter().find(|k| k.addr == addr).unwrap();
+    assert_eq!(memory.consecutive_failures, 0);
+    assert_eq!(memory.last_failure, None);
+    let row = book.load_all(false).unwrap().peers.remove(0);
+    assert_eq!(row.consecutive_failures, 0);
+    assert_eq!(row.last_failure, None);
+    assert_eq!(mgr.addresses_to_connect(now, 4), vec![addr]);
+}
+
+#[test]
+fn recovery_selection_filters_per_ip_and_per_subnet_limits() {
+    let now = Instant::now();
+    let mut mgr = PeerManager::new(1);
+    let pending = addr(41, 1, 1, 1, 1);
+    mgr.register_outbound(pending, now).unwrap();
+    let mut duplicate_ip = recovery_known(1, now);
+    duplicate_ip.addr.set_port(2);
+    mgr.restore_known_peer(duplicate_ip);
+    for i in 1..=3 {
+        mgr.register_outbound(addr(50, 1, 1, i, 1), now).unwrap();
+    }
+    let mut saturated_subnet = recovery_known(10, now);
+    saturated_subnet.addr = addr(50, 1, 1, 4, 1);
+    mgr.restore_known_peer(saturated_subnet);
+    let allowed = recovery_known(2, now);
+    mgr.restore_known_peer(allowed.clone());
+    assert_eq!(mgr.addresses_for_recovery(now, 32, 0), vec![allowed.addr]);
+}
+
+#[test]
+fn penalty_score_survives_reconnect_from_same_ip() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    let a = addr(10, 0, 0, 1, 40001);
+    mgr.register_inbound(a, now).unwrap();
+    mgr.complete_handshake(&a, spec(), None, now).unwrap();
+    let mut t = now;
+    for _ in 0..3 {
+        mgr.penalize(&a, Penalty::Spam, t);
+        t += crate::peer::SAFE_INTERVAL;
+    }
+    assert_eq!(mgr.get(&a).unwrap().score.raw_score(), 75);
+    mgr.disconnect(&a);
+    assert_eq!(mgr.retained_score(a.ip(), now), Some(75));
+
+    // Same IP, new ephemeral port: the score follows the address.
+    let b = addr(10, 0, 0, 1, 40002);
+    mgr.register_inbound(b, now).unwrap();
+    assert_eq!(mgr.get(&b).unwrap().score.effective_score(now), 75);
+    assert_eq!(mgr.retained_score(a.ip(), now), None);
+
+    // A different IP starts clean.
+    let c = addr(10, 0, 0, 2, 40003);
+    mgr.register_inbound(c, now).unwrap();
+    assert_eq!(mgr.get(&c).unwrap().score.effective_score(now), 0);
+}
+
+#[test]
+fn penalty_score_survives_idle_eviction() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    let a = addr(10, 0, 0, 3, 9030);
+    mgr.register_outbound(a, now).unwrap();
+    mgr.penalize(&a, Penalty::Spam, now);
+    let later = now + crate::peer::CONNECT_TIMEOUT + std::time::Duration::from_secs(1);
+    assert_eq!(mgr.evict_timed_out(later).len(), 1);
+    mgr.register_outbound(a, later).unwrap();
+    assert_eq!(mgr.get(&a).unwrap().score.effective_score(later), 25);
+}
+
+#[test]
+fn reconnecting_peer_is_banned_on_cumulative_score() {
+    let mut mgr = PeerManager::new(1);
+    let now = Instant::now();
+    let mut t = now;
+    let mut banned = false;
+    // Reconnect after every penalty: with per-connection scores this never
+    // reaches the ban threshold.
+    for i in 0..40u16 {
+        let a = addr(10, 0, 0, 4, 41000 + i);
+        if mgr.register_inbound(a, t).is_err() {
+            banned = true;
+            break;
+        }
+        if mgr.penalize(&a, Penalty::Spam, t) == PenaltyOutcome::Banned {
+            banned = true;
+            break;
+        }
+        mgr.disconnect(&a);
+        t += crate::peer::SAFE_INTERVAL;
+    }
+    assert!(banned, "repeated reconnects must not reset the score");
+    assert!(mgr.is_banned(&addr(10, 0, 0, 4, 1), t));
 }

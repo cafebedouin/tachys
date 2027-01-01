@@ -168,6 +168,8 @@ command. A second line follows with the transaction id and the receipt; it count
 - A payment "not included" after ten blocks is given up, and its coins count as the wallet's again; but its signed
   transaction is still valid and could yet be included. So the wallet's next payment always spends one of those
   coins: of the two, only one can ever confirm. Paying again is therefore safe, and may make the first one void.
+  One case is refused for a while: when every coin of the payment given up is held by a payment that still waits,
+  nothing is signed until that one settles, because nothing a new payment spent would stand in the first one's way.
 - If a node was sent a payment and did not answer, or answered with a fault of its own, the payment is kept as
   waiting even if another node then refuses it (the first may hold it). Its coins are held back for up to ten
   blocks. That is the cautious reading, and it costs a wait.

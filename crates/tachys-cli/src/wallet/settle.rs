@@ -109,6 +109,48 @@ pub(super) fn take_from_pools(
     }
 }
 
+/// A box id as the wallet writes one: 64 hex digits in lower case, or nothing if the text is not an id. A box is
+/// known by its 32 bytes, and the same bytes written in capitals are the same box: until finding 80 an id was kept
+/// as whoever gave it had spelled it (a payer's receipt, a node's list), so one box under two spellings was tracked
+/// twice, counted twice in the balance, and told as a new payment the second time.
+pub(crate) fn as_box_id(text: &str) -> Option<String> {
+    (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
+}
+
+/// Every id in the one spelling, each once, in the order they came. What is not an id is left as it is, for the proof
+/// to refuse by name.
+pub(crate) fn one_spelling(ids: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids.iter_mut() {
+        if let Some(id_as_written) = as_box_id(id) {
+            *id = id_as_written;
+        }
+    }
+    ids.retain(|id| seen.insert(id.clone()));
+}
+
+/// The ids given with `--ids`, each once and in one spelling: a box named twice, or again in capitals, is one box.
+pub(crate) fn ids_given(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = text
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    one_spelling(&mut ids);
+    ids
+}
+
+/// The box ids in one page of a node's list, and how many entries the page had: what is no id is left out of the
+/// first and counted in the second, so a page is not taken for the last one because an entry of it was dropped.
+pub(crate) fn page_ids(entries: &[serde_json::Value]) -> (Vec<String>, usize) {
+    let ids = entries
+        .iter()
+        .filter_map(|b| b["boxId"].as_str().and_then(as_box_id))
+        .collect();
+    (ids, entries.len())
+}
+
 /// Asks every node what it lists for each address, and adds what is not yet asked about: a node can hide a box
 /// but cannot invent one, because everything listed is proven like a receipt. Handed back: whether every node
 /// answered in full for every address, and whether any answered at all.
@@ -139,19 +181,31 @@ pub(super) fn listed_at(
                 let text = r.into_string().unwrap_or_default();
                 cost.received += text.len();
                 any_listed = true;
-                let page: Vec<String> = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.as_array().map(|x| {
-                            x.iter()
-                                .filter_map(|b| b["boxId"].as_str().map(String::from))
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default();
-                let n_page = page.len();
+                // only what reads as an id is taken, and written one way (see `one_spelling`)
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                let (mut page, n_page) = page_ids(&entries);
+                // an entry that is no id is not asked about: the page is as long as the node made it, and what the
+                // node listed is not taken for everything
+                if page.len() != n_page {
+                    say!(
+                        "reconcile: {n} listed {} entries that are no box id; they are left out",
+                        n_page - page.len()
+                    );
+                    all_listed = false;
+                }
+                // 200 were asked for: a node that answers with more is not taken at its word for the rest, and what
+                // it listed is not taken for everything
+                if n_page > 200 {
+                    say!("reconcile: {n} answered a page of {n_page} boxes where 200 were asked for; only 200 are looked at");
+                    page.truncate(200);
+                    all_listed = false;
+                }
                 listed.extend(page);
-                if n_page < 200 {
+                if n_page != 200 {
                     break;
                 }
                 // a node that lists more than this is not followed further, and what it listed is not taken for everything
@@ -162,17 +216,18 @@ pub(super) fn listed_at(
                 }
                 offset += 200;
             }
-            let fresh: Vec<String> = listed
-                .iter()
-                .filter(|i| !ids.contains(i))
-                .cloned()
-                .collect();
+            let before = ids.len();
+            for id in &listed {
+                // each once, however often the node lists it
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
             say!(
                 "reconcile: {n} lists {} unspent boxes, {} not yet tracked",
                 listed.len(),
-                fresh.len()
+                ids.len() - before
             );
-            ids.extend(fresh);
         }
     }
     (all_listed, any_listed)
@@ -872,13 +927,23 @@ pub(super) fn cmd_sync(c: &Ctx, o: Open) -> Ended {
     }
     let nodes: Vec<String> = crate::nodes::each(node);
     let mut cost = RestCost::default();
+    // a wallet file from before finding 80 may hold a box under an id in capitals, beside the same box in lower case
+    // or alone: it is kept once, under the one spelling
+    let respelt: Vec<String> = w
+        .boxes
+        .keys()
+        .filter(|k| as_box_id(k).is_some_and(|id| id != **k))
+        .cloned()
+        .collect();
+    for old in respelt {
+        if let (Some(b), Some(id)) = (w.boxes.remove(&old), as_box_id(&old)) {
+            w.boxes.entry(id).or_insert(b);
+        }
+    }
     let mut tracked: Vec<String> = w.boxes.keys().cloned().collect();
     let mut ids: Vec<String> = match sub {
-        "receive" => arg(args, "--ids", String::new())?
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        // in one spelling from the start: the pools are asked about these before the later `one_spelling`
+        "receive" => ids_given(&arg(args, "--ids", String::new())?),
         "status" | "restore" | "watch" => {
             // boxes we created ourselves (change from our own payments) are looked for without asking anyone
             let mut v = tracked.clone();
@@ -957,6 +1022,8 @@ pub(super) fn cmd_sync(c: &Ctx, o: Open) -> Ended {
         (false, false)
     };
     crate::out::set("listed_by_all", reconcile.then_some(all_listed));
+    // however an id was spelled by whoever gave it (`--ids`, a node's list), it is asked about and kept in one spelling
+    one_spelling(&mut ids);
     // nothing known and nobody to ask is not "a balance of nothing"
     if ids.is_empty() && reconcile && !any_listed {
         return Err("no node answered what this wallet's addresses hold".into());

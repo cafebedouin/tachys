@@ -9,6 +9,9 @@
 //!   lower (large blocks / slow links need headroom, and an over-tight
 //!   timeout causes false timeouts -> wasted re-requests + spurious
 //!   NonDelivery penalties / body-streak increments).
+//! - For a block section the 3s count from when the peer last sent section
+//!   data, since it answers one request after another. After
+//!   [`MAX_SECTION_WAIT`] another peer is asked in any case.
 //! - On timeout: NonDelivery penalty **only when** no modifier has been
 //!   accepted anywhere since the request (`requested_at >=
 //!   last_modifier_got_time`); otherwise soft re-request. Then reassign.
@@ -16,6 +19,10 @@
 //! - On partial delivery: accept what arrived, re-request remainder
 //! - Max in-flight requests per peer: 1200 (see [`MAX_IN_FLIGHT_PER_PEER`],
 //!   sized for anchored multi-batch pipelining — see the const-level doc).
+//!   Block sections have a smaller window that follows how fast the peer
+//!   answers (see the `asked` module).
+//! - Every answer to a request of ours is told apart from unsolicited data,
+//!   however late it is ([`DeliveryTracker::owes`]).
 //!
 //! Per spec Section 9 (unsolicited modifier policy):
 //! - status=Requested: accept
@@ -26,8 +33,34 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::peer::PeerId;
+use crate::types::ModifierTypeId;
+
+mod asked;
+mod late;
+
+use asked::Asked;
+use late::{LateAllowances, LateState};
+
+/// Identity of a tracked modifier: `(modifier type id, modifier id)`.
+///
+/// Every map in the tracker is keyed by both parts, so an id announced or
+/// requested under one type never shadows, satisfies, or blocks a request
+/// for the same id under another type.
+pub type ModifierKey = (u8, [u8; 32]);
 
 pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a peer may leave the few headers it announced unanswered before it
+/// is asked for them once more. A peer can announce the block it mined a moment
+/// before it can serve it, and leave a request in between unanswered.
+pub const ASK_AGAIN_AFTER: Duration = Duration::from_millis(500);
+
+/// More headers than this in one peer's requests are a download, not new
+/// blocks.
+const MAX_NEW_HEADERS: usize = 4;
+
+/// Longest a block section stays with a peer that keeps sending others.
+pub const MAX_SECTION_WAIT: Duration = Duration::from_secs(30);
 
 /// Max in-flight modifier IDs per peer.
 ///
@@ -60,14 +93,6 @@ const MAX_RECEIVED_ENTRIES: usize = 10_000;
 /// relative to `DELIVERY_TIMEOUT` so nothing in active use is ever swept.
 const RELEASED_SHADOW_TTL: Duration = Duration::from_secs(60);
 
-/// How long a `late_acceptable` allowance lives. Mirrors
-/// [`RELEASED_SHADOW_TTL`]: an answer later than this can no longer be
-/// "late" in any useful sense — the section has either left the assembly
-/// window or been abandoned, and keeping the allowance forever leaks
-/// entries (issue #245 / audit M-7) while risking a stale allowance
-/// suppressing a legitimate future RejectSpam.
-const LATE_ACCEPTABLE_TTL: Duration = Duration::from_secs(60);
-
 /// Status of a modifier in the delivery pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModifierStatus {
@@ -75,9 +100,10 @@ pub enum ModifierStatus {
     Requested,
     /// We've received this modifier (at least once).
     Received,
-    /// We don't know about this modifier (never requested).
+    /// No current request or retained receipt, including a released retry.
     Unknown,
-    /// Delivery failed after MAX_RETRIES attempts. Will not be re-requested.
+    /// Reserved explicit failure status. Timeout/cancel exhaustion instead
+    /// resets to Unknown so a later download round can try again.
     Failed,
 }
 
@@ -95,10 +121,11 @@ pub enum DeliveryAction {
 /// Result of cancelling a peer's requests.
 #[derive(Debug)]
 pub struct CancelResult {
-    /// Modifier IDs that can be retried from a different peer.
-    pub retryable: Vec<[u8; 32]>,
-    /// Modifier IDs that have exceeded MAX_RETRIES and are permanently failed.
-    pub exhausted: Vec<[u8; 32]>,
+    /// Modifiers that can be retried from a different peer.
+    pub retryable: Vec<ModifierKey>,
+    /// Modifiers that exhausted this retry cycle, now Unknown. A later
+    /// download round can request them again.
+    pub exhausted: Vec<ModifierKey>,
 }
 
 /// Result of checking for timed-out deliveries.
@@ -108,58 +135,46 @@ pub struct TimeoutResult {
     /// exhausted hard timeouts (so the coordinator can still attribute
     /// the final NonDelivery penalty). Callers must exclude
     /// [`Self::exhausted`] from same-tick re-request.
-    pub retryable: Vec<(PeerId, Vec<[u8; 32]>)>,
+    pub retryable: Vec<(PeerId, Vec<ModifierKey>)>,
     /// Modifier IDs that have exceeded MAX_RETRIES. Still present in
     /// [`Self::retryable`] for penalty attribution; not re-requested
     /// this tick. Status returns to Unknown (Scala parity).
-    pub exhausted: Vec<[u8; 32]>,
+    pub exhausted: Vec<ModifierKey>,
     /// Timed-out modifier IDs that should attract a NonDelivery penalty
     /// (and retry-count increment). Empty for "soft" timeouts where the
     /// node has received *some* modifier from anywhere since the request
     /// was issued — Scala `checkDelivery` connectivity gate
     /// (`ri.requestTime < lastModifierGotTime`). Includes the final
     /// exhausted attempt.
-    pub penalize: HashSet<[u8; 32]>,
+    pub penalize: HashSet<ModifierKey>,
 }
 
-/// A single in-flight request.
-// `dead_code`: `modifier_type` is read by the sync coordinator
-// (`ergo-sync`) when classifying timeouts; the field is kept on the
-// struct so the read path doesn't need a parallel side-channel, even
-// though no code in this crate reads it directly.
+/// A single in-flight request. The modifier type is part of the map key.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct InflightRequest {
     peer: PeerId,
     requested_at: Instant,
-    modifier_type: u8,
     /// HOL-hedge reassignments so far in this request cycle. Bounded by
     /// [`MAX_HEDGES`]; reset to 0 by a fresh `request` (re-entry after a
     /// timeout), not by `reassign`.
     hedge_count: u8,
-}
-
-/// A `late_acceptable` entry: the peers still allowed to answer, and
-/// when the allowance was first granted (for the TTL sweep).
-#[derive(Debug)]
-struct LateAllowance {
-    peers: HashSet<PeerId>,
-    first_seen: Instant,
+    /// Whether the peer was asked a second time; see [`ASK_AGAIN_AFTER`].
+    asked_again: bool,
 }
 
 /// Tracks modifier delivery state across all peers.
 pub struct DeliveryTracker {
     /// Modifier ID → in-flight request (if currently requested).
-    inflight: HashMap<[u8; 32], InflightRequest>,
+    inflight: HashMap<ModifierKey, InflightRequest>,
     /// Bounded set of received modifier IDs. FIFO eviction at MAX_RECEIVED_ENTRIES.
-    received_order: VecDeque<[u8; 32]>,
-    received_set: HashSet<[u8; 32]>,
+    received_order: VecDeque<ModifierKey>,
+    received_set: HashSet<ModifierKey>,
     /// Count of in-flight requests per peer.
     peer_inflight_count: HashMap<PeerId, usize>,
     /// Retry count per modifier ID. Incremented on each timeout/cancel.
-    retry_count: HashMap<[u8; 32], u8>,
-    /// Modifiers that have exhausted retries. Will not be re-requested.
-    failed: HashSet<[u8; 32]>,
+    retry_count: HashMap<ModifierKey, u8>,
+    /// Explicit failures (not populated by ordinary timeout/cancel exhaustion).
+    failed: HashSet<ModifierKey>,
     /// Peers whose late delivery is still acceptable for a modifier.
     ///
     /// Timeout and HOL-reassignment remove a peer from the active owner slot,
@@ -167,18 +182,14 @@ pub struct DeliveryTracker {
     /// those peers here so useful late data is accepted instead of discarded
     /// as unsolicited spam.
     ///
-    /// Entries carry their first-seen time and are swept by
-    /// `check_timeouts` after [`LATE_ACCEPTABLE_TTL`] — an allowance
-    /// that old can never correspond to a useful answer, and without
-    /// the sweep the map grows for the node's lifetime (issue #245 /
-    /// audit M-7: abandoned IDs left permanent entries).
-    late_acceptable: HashMap<[u8; 32], LateAllowance>,
-    /// Last-known `modifier_type` for IDs whose `inflight` entry was
-    /// removed by `check_timeouts` / `cancel_peer`. Lets retry-bucket
-    /// classifiers read the original requested type AFTER the
-    /// inflight entry is gone.
+    /// `check_timeouts` sweeps each allowance 60 s after it was granted, so
+    /// abandoned ids do not accumulate (issue #245 / audit M-7), and the
+    /// number kept is capped per peer and in total.
+    late_acceptable: LateAllowances,
+    /// Release time for modifiers whose `inflight` entry was removed by
+    /// `check_timeouts` / `cancel_peer` and that may be re-requested.
     ///
-    /// Value is `(modifier_type, released_at)`. Precise eviction drops an
+    /// Value is `released_at`. Precise eviction drops an
     /// entry when the ID re-enters `inflight` (via `request`), when
     /// retries are exhausted, or when it is marked received (a late
     /// delivery accepted post-timeout). An id that times out and is then
@@ -186,7 +197,21 @@ pub struct DeliveryTracker {
     /// `check_timeouts` sweep reclaims any entry older than
     /// `RELEASED_SHADOW_TTL`. Either way the map cannot grow for the
     /// node's lifetime.
-    recently_released: HashMap<[u8; 32], (u8, Instant)>,
+    recently_released: HashMap<ModifierKey, Instant>,
+    /// Requests sent and not answered yet, by peer.
+    asked: Asked,
+    /// When the message being handled had arrived.
+    arrived_at: Option<Instant>,
+}
+
+/// How long a request in flight has been waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    pub peer: PeerId,
+    /// Since the request, or since the peer last sent section data.
+    pub quiet: Duration,
+    /// Since the request.
+    pub total: Duration,
 }
 
 impl DeliveryTracker {
@@ -199,17 +224,20 @@ impl DeliveryTracker {
             retry_count: HashMap::new(),
             recently_released: HashMap::new(),
             failed: HashSet::new(),
-            late_acceptable: HashMap::new(),
+            late_acceptable: LateAllowances::default(),
+            asked: Asked::default(),
+            arrived_at: None,
         }
     }
 
     /// Get the delivery status of a modifier.
-    pub fn status(&self, modifier_id: &[u8; 32]) -> ModifierStatus {
-        if self.inflight.contains_key(modifier_id) {
+    pub fn status(&self, modifier_type: u8, modifier_id: &[u8; 32]) -> ModifierStatus {
+        let key = (modifier_type, *modifier_id);
+        if self.inflight.contains_key(&key) {
             ModifierStatus::Requested
-        } else if self.received_set.contains(modifier_id) {
+        } else if self.received_set.contains(&key) {
             ModifierStatus::Received
-        } else if self.failed.contains(modifier_id) {
+        } else if self.failed.contains(&key) {
             ModifierStatus::Failed
         } else {
             ModifierStatus::Unknown
@@ -218,30 +246,135 @@ impl DeliveryTracker {
 
     /// Determine what to do when a modifier arrives from a specific peer.
     /// Validates that the delivering peer is the one we requested from.
-    /// A modifier delivered by the wrong peer is treated as unsolicited.
-    pub fn on_received(&self, modifier_id: &[u8; 32], from_peer: &PeerId) -> DeliveryAction {
-        match self.inflight.get(modifier_id) {
-            Some(req) if req.peer == *from_peer => DeliveryAction::Accept,
-            // Wrong current owner, but this peer is answering a request we
-            // previously sent before timeout/reassignment. Accept it: a late
-            // valid section is exactly what unblocks HOL stalls.
-            Some(_) if self.late_delivery_allowed(modifier_id, from_peer) => DeliveryAction::Accept,
-            Some(_) => DeliveryAction::RejectSpam,
-            None => {
-                if self.received_set.contains(modifier_id) {
-                    DeliveryAction::Ignore
-                } else if self.late_delivery_allowed(modifier_id, from_peer) {
+    /// A modifier delivered by the wrong peer, or under a type other than
+    /// the one requested, is treated as unsolicited.
+    pub fn on_received(
+        &self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        from_peer: &PeerId,
+    ) -> DeliveryAction {
+        let key = (modifier_type, *modifier_id);
+        match self.inflight.get(&key) {
+            Some(req) if req.peer == *from_peer => return DeliveryAction::Accept,
+            None if self.received_set.contains(&key) => return DeliveryAction::Ignore,
+            _ => {}
+        }
+        // Not the current owner, but this peer may be answering a request we
+        // sent before a timeout or reassignment. Accept it: a late valid
+        // section is exactly what unblocks HOL stalls.
+        match self.late_acceptable.state(&key, from_peer) {
+            Some(LateState::Pending) => DeliveryAction::Accept,
+            Some(LateState::Answered) => DeliveryAction::Ignore,
+            // An answer that comes later still. A section is taken, since
+            // nobody delivered it so far; headers and transactions are asked
+            // for again elsewhere.
+            None if self.asked.owes(from_peer, &key) => {
+                if ModifierTypeId::is_block_body_section(modifier_type) {
                     DeliveryAction::Accept
                 } else {
-                    DeliveryAction::RejectSpam
+                    DeliveryAction::Ignore
                 }
             }
+            None => DeliveryAction::RejectSpam,
         }
     }
 
+    /// Whether `peer` was asked for this modifier and has not answered yet,
+    /// even if the request timed out, went to another peer or was satisfied.
+    pub fn owes(&self, modifier_type: u8, modifier_id: &[u8; 32], peer: &PeerId) -> bool {
+        self.asked.owes(peer, &(modifier_type, *modifier_id))
+    }
+
+    /// `peer` sent something under this id, valid or not. Ends one request to
+    /// it; what it sends for the id beyond that nobody asked for. Call it once
+    /// per received modifier, after [`Self::on_received`] was consulted.
+    pub fn note_answer(
+        &mut self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+        now: Instant,
+    ) {
+        let arrived = self.arrived_at.map_or(now, |at| at.min(now));
+        self.asked
+            .answered(peer, &(modifier_type, *modifier_id), arrived, now);
+    }
+
+    /// When the message had arrived whose modifiers are noted next; `None`
+    /// for one that is handled as it comes.
+    pub fn set_arrived_at(&mut self, at: Option<Instant>) {
+        self.arrived_at = at;
+    }
+
+    /// Part of a large message arrived from `peer`.
+    pub fn note_progress(&mut self, peer: &PeerId, now: Instant) {
+        self.asked.note_progress(peer, now);
+    }
+
+    /// Learn the size of a section a peer sent.
+    pub fn note_section_size(&mut self, modifier_type: u8, bytes: usize) {
+        self.asked.note_size(modifier_type, bytes);
+    }
+
+    /// Block sections of this type `peer` may be asked for now.
+    pub fn section_room(&self, peer: &PeerId, modifier_type: u8) -> usize {
+        self.asked
+            .section_room(peer, modifier_type)
+            .min(self.available_slots(peer))
+    }
+
+    /// Whether `peer` could be asked for more block sections than it is about
+    /// to send.
+    pub fn is_half_idle(&self, peer: &PeerId) -> bool {
+        self.asked.is_half_idle(peer)
+    }
+
+    /// Most ids of this type to put into one request message.
+    pub fn per_request(&self, modifier_type: u8) -> usize {
+        self.asked.per_request(modifier_type)
+    }
+
+    /// Whether a section can be asked of `peer`: it has room and is not about
+    /// to send it already.
+    pub fn may_ask(&self, modifier_type: u8, modifier_id: &[u8; 32], peer: &PeerId) -> bool {
+        self.section_room(peer, modifier_type) > 0
+            && !self.asked.waits_for(peer, &(modifier_type, *modifier_id))
+    }
+
+    /// Whether `peer` owes us `modifier_id` under a type other than
+    /// `modifier_type` — i.e. a delivery arrived carrying the wrong type for
+    /// an id we did ask this peer for. Lets the caller tell a mistyped answer
+    /// apart from an unsolicited one.
+    pub fn requested_under_other_type(
+        &self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+    ) -> bool {
+        use crate::types::ModifierTypeId as T;
+        [
+            T::Header,
+            T::BlockTransactions,
+            T::ADProofs,
+            T::Extension,
+            T::Transaction,
+        ]
+        .into_iter()
+        .map(T::as_byte)
+        .filter(|t| *t != modifier_type)
+        .any(|t| {
+            self.inflight
+                .get(&(t, *modifier_id))
+                .is_some_and(|req| req.peer == *peer)
+        })
+    }
+
     /// Register a request: we've sent RequestModifier for these IDs to this peer.
-    /// Returns the IDs that were actually registered (skipping already-requested,
-    /// already-received, or failed ones, and respecting per-peer limits).
+    /// Returns the IDs to send (skipping already-requested, already-received, or
+    /// failed ones, and respecting per-peer limits). A section the peer was asked
+    /// for before and is still about to send becomes its request again, but is not
+    /// returned.
     pub fn request(
         &mut self,
         peer: PeerId,
@@ -274,66 +407,113 @@ impl DeliveryTracker {
         now: Instant,
         allow_failed: bool,
     ) -> Vec<[u8; 32]> {
-        let current_count = self.peer_inflight_count.get(&peer).copied().unwrap_or(0);
-        let available = MAX_IN_FLIGHT_PER_PEER.saturating_sub(current_count);
+        let is_section = ModifierTypeId::is_block_body_section(modifier_type);
+        let available = if is_section {
+            self.section_room(&peer, modifier_type)
+        } else {
+            self.available_slots(&peer)
+        };
 
         let mut registered = Vec::new();
+        let mut taken = 0;
         for id in modifier_ids {
-            if registered.len() >= available {
+            if taken >= available {
                 break;
             }
             // Skip if already requested or received. Failed IDs are skipped
             // for ordinary requests but can be explicitly revived by recovery
             // paths that need to make forward progress.
-            if self.inflight.contains_key(id)
-                || self.received_set.contains(id)
-                || (!allow_failed && self.failed.contains(id))
+            let key = (modifier_type, *id);
+            if self.inflight.contains_key(&key)
+                || self.received_set.contains(&key)
+                || (!allow_failed && self.failed.contains(&key))
             {
                 continue;
             }
-            if allow_failed && self.failed.remove(id) {
-                self.retry_count.remove(id);
+            // A section the peer is about to send already is its to deliver
+            // again, without another request.
+            let on_its_way = is_section && self.asked.waits_for(&peer, &key);
+            if allow_failed && self.failed.remove(&key) {
+                self.retry_count.remove(&key);
             }
             // Re-entering inflight clears any stale recently-released
-            // type record — the live entry below is now authoritative.
-            self.recently_released.remove(id);
+            // record — the live entry below is now authoritative.
+            self.recently_released.remove(&key);
             self.inflight.insert(
-                *id,
+                key,
                 InflightRequest {
                     peer,
                     requested_at: now,
-                    modifier_type,
                     hedge_count: 0,
+                    asked_again: false,
                 },
             );
-            registered.push(*id);
+            taken += 1;
+            if !on_its_way {
+                registered.push(*id);
+            }
         }
 
+        if taken > 0 {
+            *self.peer_inflight_count.entry(peer).or_insert(0) += taken;
+        }
         if !registered.is_empty() {
-            *self.peer_inflight_count.entry(peer).or_insert(0) += registered.len();
+            self.note_sent(peer, modifier_type, &registered, now);
         }
         registered
     }
 
+    /// The request for `ids` was handed to `peer`'s connection at `now`. Time
+    /// before that does not count as waiting.
+    pub fn note_sent_at(
+        &mut self,
+        modifier_type: u8,
+        ids: &[[u8; 32]],
+        peer: &PeerId,
+        now: Instant,
+    ) {
+        for id in ids {
+            let key = (modifier_type, *id);
+            if let Some(req) = self.inflight.get_mut(&key).filter(|r| r.peer == *peer) {
+                req.requested_at = req.requested_at.max(now);
+            }
+            self.asked.sent_at(peer, &key, now);
+        }
+    }
+
+    /// Sections requested or reassigned one by one go to `peer` in one message,
+    /// after those sent so far. A peer answers message by message, so this
+    /// decides what an answer says about the sections still missing.
+    pub fn note_one_message(&mut self, modifier_type: u8, ids: &[[u8; 32]], peer: &PeerId) {
+        let keys: Vec<ModifierKey> = ids.iter().map(|id| (modifier_type, *id)).collect();
+        self.asked.sent_together(peer, &keys);
+    }
+
+    fn note_sent(&mut self, peer: PeerId, modifier_type: u8, ids: &[[u8; 32]], now: Instant) {
+        let keys: Vec<ModifierKey> = ids.iter().map(|id| (modifier_type, *id)).collect();
+        self.asked.sent(peer, &keys, now);
+    }
+
     /// Mark a modifier as successfully received. Removes from inflight.
     /// Evicts oldest entry if the received set exceeds MAX_RECEIVED_ENTRIES.
-    pub fn mark_received(&mut self, modifier_id: &[u8; 32]) {
-        if let Some(req) = self.inflight.remove(modifier_id) {
+    pub fn mark_received(&mut self, modifier_type: u8, modifier_id: &[u8; 32]) {
+        let key = (modifier_type, *modifier_id);
+        if let Some(req) = self.inflight.remove(&key) {
             if let Some(count) = self.peer_inflight_count.get_mut(&req.peer) {
                 *count = count.saturating_sub(1);
             }
         }
-        self.late_acceptable.remove(modifier_id);
-        self.failed.remove(modifier_id);
-        self.retry_count.remove(modifier_id);
+        self.late_acceptable.forget_key(&key);
+        self.failed.remove(&key);
+        self.retry_count.remove(&key);
         // A modifier can reach `received` via a late delivery accepted
         // after it timed out — in which case it still carries a
-        // `recently_released` type shadow. Receiving is terminal (it is
+        // `recently_released` record. Receiving is terminal (it is
         // never re-requested, re-timed-out, or exhausted), so evict the
         // shadow here or it would never leave.
-        self.recently_released.remove(modifier_id);
-        if self.received_set.insert(*modifier_id) {
-            self.received_order.push_back(*modifier_id);
+        self.recently_released.remove(&key);
+        if self.received_set.insert(key) {
+            self.received_order.push_back(key);
             // FIFO eviction when over capacity.
             while self.received_order.len() > MAX_RECEIVED_ENTRIES {
                 if let Some(old) = self.received_order.pop_front() {
@@ -350,12 +530,64 @@ impl DeliveryTracker {
     /// (for example, a far-ahead orphan header during IBD). If the bytes are
     /// dropped, keeping `Received` would make future legitimate `Inv`s skip the
     /// modifier and could strand header sync at that height.
-    pub fn forget_received(&mut self, modifier_id: &[u8; 32]) -> bool {
-        let removed = self.received_set.remove(modifier_id);
+    pub fn forget_received(&mut self, modifier_type: u8, modifier_id: &[u8; 32]) -> bool {
+        let key = (modifier_type, *modifier_id);
+        let removed = self.received_set.remove(&key);
         if removed {
-            self.received_order.retain(|id| id != modifier_id);
+            self.received_order.retain(|k| *k != key);
         }
         removed
+    }
+
+    /// `peer` answered a request, but the answer did not complete it (its copy
+    /// failed, or could not be used now). Ends that peer's part only: a
+    /// request in flight to another peer stays, and so do other peers' late
+    /// allowances. The modifier can be requested again.
+    pub fn release_answered(
+        &mut self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+        now: Instant,
+    ) {
+        let key = (modifier_type, *modifier_id);
+        if self.inflight.get(&key).is_some_and(|req| req.peer == *peer) {
+            self.inflight.remove(&key);
+            if let Some(count) = self.peer_inflight_count.get_mut(peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.peer_inflight_count.remove(peer);
+                }
+            }
+        }
+        self.late_acceptable.answered(key, *peer, now);
+    }
+
+    /// Whether `peer` answered for this modifier recently without completing
+    /// the request (see [`Self::release_answered`]).
+    pub fn answered_recently(
+        &self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+    ) -> bool {
+        self.late_acceptable
+            .state(&(modifier_type, *modifier_id), peer)
+            == Some(LateState::Answered)
+    }
+
+    /// Whether `peer` was asked for this modifier recently, including a
+    /// request still in flight to it.
+    pub fn asked_recently(&self, modifier_type: u8, modifier_id: &[u8; 32], peer: &PeerId) -> bool {
+        let key = (modifier_type, *modifier_id);
+        self.inflight.get(&key).is_some_and(|req| req.peer == *peer)
+            || self.late_acceptable.state(&key, peer).is_some()
+    }
+
+    /// How many peers were asked for this modifier recently without
+    /// completing the request, not counting one it is in flight to.
+    pub fn recent_misses(&self, modifier_type: u8, modifier_id: &[u8; 32]) -> usize {
+        self.late_acceptable.holders(&(modifier_type, *modifier_id))
     }
 
     /// Fully forget a modifier that just timed out, dropping every
@@ -367,28 +599,77 @@ impl DeliveryTracker {
     /// shadow and a `retry_count` bump). This clears those leftovers,
     /// returning the modifier to `Unknown` status — but DELIBERATELY
     /// leaves the `late_acceptable` allowance that `check_timeouts`
-    /// recorded (`allow_late_delivery`) in place: a tx the peer was slow
+    /// recorded (`LateAllowances::grant`) in place: a tx the peer was slow
     /// on may still arrive, and that late delivery must be ACCEPTED, not
     /// `RejectSpam`-penalized — penalizing it would defeat the very
     /// "no reason to penalize" goal of forgetting. `mark_received` clears
     /// the allowance when the tx actually arrives. (Leaving it matches
     /// how block sections already behave; the entry is otherwise dropped
-    /// on arrival or, for a never-arriving tx, persists like any other
-    /// un-received modifier's allowance.)
+    /// on arrival, 60 s later, or when a cap is reached.)
     ///
-    /// Scala parity: `checkDelivery` forgets a timed-out mempool
-    /// transaction via `clearStatusForModifier(id, txTypeId, Requested)`
-    /// — a tx may legitimately have left the peer's mempool, so the
-    /// peer is not penalized and the tx is not re-requested
-    /// (ErgoNodeViewSynchronizer.scala, "no reason to penalize").
-    pub fn forget_timed_out(&mut self, modifier_id: &[u8; 32]) {
-        self.recently_released.remove(modifier_id);
-        self.retry_count.remove(modifier_id);
+    /// As in Scala's `checkDelivery`, a timed-out transaction costs the peer
+    /// nothing: it may legitimately have left that peer's mempool
+    /// (ErgoNodeViewSynchronizer.scala, "no reason to penalize"). The
+    /// coordinator then asks another peer that announced it, if any.
+    pub fn forget_timed_out(&mut self, key: &ModifierKey) {
+        self.recently_released.remove(key);
+        self.retry_count.remove(key);
+    }
+
+    /// The headers to ask their peers for a second time, by peer: the few new
+    /// ones a peer has left unanswered for [`ASK_AGAIN_AFTER`]. The first request
+    /// stays the one that times out.
+    pub fn headers_to_ask_again(&mut self, now: Instant) -> Vec<(PeerId, Vec<[u8; 32]>)> {
+        let header = ModifierTypeId::Header.as_byte();
+        let mut due: HashMap<PeerId, (usize, Vec<[u8; 32]>)> = HashMap::new();
+        for ((_, id), req) in self.inflight.iter().filter(|((t, _), _)| *t == header) {
+            let (asked, ids) = due.entry(req.peer).or_default();
+            *asked += 1;
+            if !req.asked_again
+                && now.saturating_duration_since(req.requested_at) >= ASK_AGAIN_AFTER
+                && ids.len() < MAX_NEW_HEADERS
+            {
+                ids.push(*id);
+            }
+        }
+        due.retain(|_, (asked, ids)| *asked <= MAX_NEW_HEADERS && !ids.is_empty());
+        let mut again = Vec::with_capacity(due.len());
+        for (peer, (_, ids)) in due {
+            for id in &ids {
+                if let Some(req) = self.inflight.get_mut(&(header, *id)) {
+                    req.asked_again = true;
+                }
+            }
+            self.note_sent(peer, header, &ids, now);
+            again.push((peer, ids));
+        }
+        again
+    }
+
+    /// Whether a request has waited too long, and whether nothing is to be
+    /// expected of the peer any more.
+    fn overdue(&self, key: &ModifierKey, req: &InflightRequest, now: Instant) -> Option<bool> {
+        let total = now.saturating_duration_since(req.requested_at);
+        if !ModifierTypeId::is_block_body_section(key.0) {
+            return (total > DELIVERY_TIMEOUT).then_some(true);
+        }
+        if !self.asked.waits_for(&req.peer, key) || self.quiet_for(req, now) > DELIVERY_TIMEOUT {
+            return Some(true);
+        }
+        (total > MAX_SECTION_WAIT).then_some(false)
+    }
+
+    fn quiet_for(&self, req: &InflightRequest, now: Instant) -> Duration {
+        let since = self
+            .asked
+            .progress(&req.peer)
+            .map_or(req.requested_at, |at| at.max(req.requested_at));
+        now.saturating_duration_since(since)
     }
 
     /// Check for timed-out requests. Returns a `TimeoutResult` with:
     /// - `retryable`: (peer, ids) that can be re-requested from a different peer
-    /// - `exhausted`: ids that have exceeded MAX_RETRIES (marked as Failed)
+    /// - `exhausted`: ids that reached MAX_RETRIES and returned to Unknown
     /// - `penalize`: ids whose timeout should attract NonDelivery
     ///
     /// `last_modifier_got_time` gates retry-count increments and the
@@ -410,25 +691,26 @@ impl DeliveryTracker {
         now: Instant,
         last_modifier_got_time: Option<Instant>,
     ) -> TimeoutResult {
-        let mut by_peer: HashMap<PeerId, Vec<([u8; 32], Instant)>> = HashMap::new();
+        let mut by_peer: HashMap<PeerId, Vec<(ModifierKey, Instant)>> = HashMap::new();
         let mut to_remove = Vec::new();
 
         for (id, req) in &self.inflight {
-            if now.duration_since(req.requested_at) > DELIVERY_TIMEOUT {
+            if let Some(give_up) = self.overdue(id, req, now) {
                 by_peer
                     .entry(req.peer)
                     .or_default()
                     .push((*id, req.requested_at));
-                to_remove.push(*id);
+                to_remove.push((*id, give_up));
             }
         }
 
-        for id in &to_remove {
+        for (id, give_up) in &to_remove {
             if let Some(req) = self.inflight.remove(id) {
-                self.allow_late_delivery(*id, req.peer, now);
-                // Stash the modifier_type for the retry-bucket
-                // classifier after the inflight entry is gone.
-                self.recently_released.insert(*id, (req.modifier_type, now));
+                if *give_up {
+                    self.asked.give_up(&req.peer, id);
+                }
+                self.late_acceptable.grant(*id, req.peer, now);
+                self.recently_released.insert(*id, now);
                 if let Some(count) = self.peer_inflight_count.get_mut(&req.peer) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -456,7 +738,7 @@ impl DeliveryTracker {
         // into `self.failed`, so future `delivery.request` calls
         // will accept it without needing the `request_allow_failed`
         // workaround.
-        let mut retryable: HashMap<PeerId, Vec<[u8; 32]>> = HashMap::new();
+        let mut retryable: HashMap<PeerId, Vec<ModifierKey>> = HashMap::new();
         let mut exhausted = Vec::new();
         let mut penalize = HashSet::new();
 
@@ -473,10 +755,9 @@ impl DeliveryTracker {
                     let count = self.retry_count.entry(id).or_insert(0);
                     *count += 1;
                     if *count >= MAX_RETRIES {
-                        // Clear retry bookkeeping but keep the
-                        // recently_released type shadow so the
-                        // coordinator can still classify the id
-                        // (header vs body) when emitting the final
+                        // Clear retry bookkeeping. The typed key
+                        // stays in the peer-scoped `retryable` bucket
+                        // so the coordinator can still emit the final
                         // NonDelivery / delivery-streak outcome.
                         // The id also stays in the peer-scoped
                         // `retryable` bucket below for that penalty
@@ -500,12 +781,18 @@ impl DeliveryTracker {
         // reorg). Entries created this tick are age-0, so the working set
         // the coordinator is about to re-request is never touched.
         self.recently_released
-            .retain(|_, (_, released_at)| now.duration_since(*released_at) < RELEASED_SHADOW_TTL);
+            .retain(|_, released_at| now.duration_since(*released_at) < RELEASED_SHADOW_TTL);
+        // Retry counts belong to the live request or its short retry window.
+        // Reclaim abandoned first/second attempts together with their type
+        // shadows; retaining only the hidden count would leak per-id history.
+        self.retry_count.retain(|id, _| {
+            self.inflight.contains_key(id) || self.recently_released.contains_key(id)
+        });
         // Issue #245 / audit M-7: sweep stale late-delivery allowances —
         // abandoned IDs previously kept their entries for the node's
         // lifetime.
-        self.late_acceptable
-            .retain(|_, allowance| now.duration_since(allowance.first_seen) < LATE_ACCEPTABLE_TTL);
+        self.late_acceptable.sweep(now);
+        self.asked.sweep(now);
 
         TimeoutResult {
             retryable: retryable.into_iter().collect(),
@@ -516,28 +803,32 @@ impl DeliveryTracker {
 
     /// Cancel all inflight requests for a peer (e.g., on disconnect).
     /// Increments retry count for each cancelled modifier. Returns two
-    /// lists: retryable IDs (can be reassigned) and exhausted IDs (failed).
+    /// lists: retryable IDs (can be reassigned) and exhausted IDs (Unknown).
     pub fn cancel_peer(&mut self, peer: &PeerId, now: Instant) -> CancelResult {
+        // Peer teardown revokes only that peer's eligibility, including
+        // allowances where it was merely a hedge. Other asked peers may still
+        // answer while a primary request is being rerouted.
+        self.late_acceptable.forget_peer(peer);
+        self.asked.forget_peer(peer);
         // Capture (id, type) BEFORE removing inflight entries — the
         // retry-bucket classifier consults `recently_released` after
         // this loop, so the type must be stashed BEFORE the inflight
         // entry disappears.
-        let cancelled: Vec<([u8; 32], u8)> = self
+        let cancelled: Vec<ModifierKey> = self
             .inflight
             .iter()
             .filter(|(_, req)| req.peer == *peer)
-            .map(|(id, req)| (*id, req.modifier_type))
+            .map(|(key, _)| *key)
             .collect();
-        for (id, modifier_type) in &cancelled {
-            self.inflight.remove(id);
-            self.late_acceptable.remove(id);
-            self.recently_released.insert(*id, (*modifier_type, now));
+        for key in &cancelled {
+            self.inflight.remove(key);
+            self.recently_released.insert(*key, now);
         }
         self.peer_inflight_count.remove(peer);
 
         let mut retryable = Vec::new();
         let mut exhausted = Vec::new();
-        for (id, _) in cancelled {
+        for id in cancelled {
             let count = self.retry_count.entry(id).or_insert(0);
             *count += 1;
             if *count >= MAX_RETRIES {
@@ -559,11 +850,32 @@ impl DeliveryTracker {
         }
     }
 
+    /// How long an in-flight section has been waited for, else None. Used by
+    /// the HOL hedge path. A section its owner will not send any more counts
+    /// as waiting forever.
+    pub fn waiting(&self, modifier_type: u8, id: &[u8; 32], now: Instant) -> Option<Waiting> {
+        let key = (modifier_type, *id);
+        self.inflight.get(&key).map(|req| Waiting {
+            peer: req.peer,
+            quiet: if self.asked.waits_for(&req.peer, &key) {
+                self.quiet_for(req, now)
+            } else {
+                Duration::MAX
+            },
+            total: now.saturating_duration_since(req.requested_at),
+        })
+    }
+
     /// Returns (how long inflight, current owner peer) if the ID is in-flight,
-    /// else None. Used by the HOL hedge path to find stale section assignments.
-    pub fn inflight_age(&self, id: &[u8; 32], now: Instant) -> Option<(Duration, PeerId)> {
+    /// else None.
+    pub fn inflight_age(
+        &self,
+        modifier_type: u8,
+        id: &[u8; 32],
+        now: Instant,
+    ) -> Option<(Duration, PeerId)> {
         self.inflight
-            .get(id)
+            .get(&(modifier_type, *id))
             .map(|req| (now.duration_since(req.requested_at), req.peer))
     }
 
@@ -575,11 +887,23 @@ impl DeliveryTracker {
     ///
     /// Returns `true` if the reassignment happened, `false` if the ID
     /// was not in-flight or `new_peer` is the same as the current owner.
-    pub fn reassign(&mut self, id: &[u8; 32], new_peer: PeerId, now: Instant) -> bool {
-        if self.available_slots(&new_peer) == 0 {
+    pub fn reassign(
+        &mut self,
+        modifier_type: u8,
+        id: &[u8; 32],
+        new_peer: PeerId,
+        now: Instant,
+    ) -> bool {
+        let key = (modifier_type, *id);
+        let can_ask = if ModifierTypeId::is_block_body_section(modifier_type) {
+            self.may_ask(modifier_type, id, &new_peer)
+        } else {
+            self.available_slots(&new_peer) > 0
+        };
+        if !can_ask {
             return false;
         }
-        if let Some(req) = self.inflight.get_mut(id) {
+        if let Some(req) = self.inflight.get_mut(&key) {
             if req.peer == new_peer {
                 return false;
             }
@@ -601,27 +925,11 @@ impl DeliveryTracker {
                 }
             }
             *self.peer_inflight_count.entry(new_peer).or_insert(0) += 1;
-            self.allow_late_delivery(*id, old_peer, now);
+            self.late_acceptable.grant(key, old_peer, now);
+            self.note_sent(new_peer, modifier_type, &[*id], now);
             true
         } else {
             false
-        }
-    }
-
-    fn allow_late_delivery(&mut self, id: [u8; 32], peer: PeerId, now: Instant) {
-        match self.late_acceptable.get_mut(&id) {
-            Some(allowance) => {
-                allowance.peers.insert(peer);
-            }
-            None => {
-                self.late_acceptable.insert(
-                    id,
-                    LateAllowance {
-                        peers: HashSet::from([peer]),
-                        first_seen: now,
-                    },
-                );
-            }
         }
     }
 
@@ -634,26 +942,29 @@ impl DeliveryTracker {
     /// `Ignore` (not `RejectSpam`) because `mark_received`
     /// clears the `late_acceptable` set.
     ///
-    /// **Semantics vs `cancel_peer` / timeout-`allow_late_delivery`:**
-    /// the existing private `allow_late_delivery` is for "after a
+    /// **Semantics vs `cancel_peer` / the allowance granted on timeout:**
+    /// the timeout and reassignment paths grant an allowance for "after a
     /// timeout/reassignment, peer X is still accepted as a late
     /// answerer". This proactive variant is the hedged-request
     /// case — peer X never timed out; we asked them concurrently
     /// with a primary as a race-for-fastest-delivery strategy.
     /// Both populate the same `late_acceptable` map; the receive
     /// path treats them identically.
-    pub fn register_hedge_peers(&mut self, ids: &[[u8; 32]], peers: &[PeerId], now: Instant) {
+    pub fn register_hedge_peers(
+        &mut self,
+        modifier_type: u8,
+        ids: &[[u8; 32]],
+        peers: &[PeerId],
+        now: Instant,
+    ) {
         for id in ids {
             for &peer in peers {
-                self.allow_late_delivery(*id, peer, now);
+                self.late_acceptable.grant((modifier_type, *id), peer, now);
             }
         }
-    }
-
-    fn late_delivery_allowed(&self, id: &[u8; 32], peer: &PeerId) -> bool {
-        self.late_acceptable
-            .get(id)
-            .is_some_and(|allowance| allowance.peers.contains(peer))
+        for &peer in peers {
+            self.note_sent(peer, modifier_type, ids, now);
+        }
     }
 
     /// Test-only: force a modifier back to Unknown, bypassing the
@@ -661,16 +972,18 @@ impl DeliveryTracker {
     /// that need to observe successive request_missing_sections calls
     /// against the same pending set without simulating timeouts.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn test_reset_status(&mut self, modifier_id: &[u8; 32]) {
-        if let Some(info) = self.inflight.remove(modifier_id) {
+    pub fn test_reset_status(&mut self, modifier_type: u8, modifier_id: &[u8; 32]) {
+        let key = (modifier_type, *modifier_id);
+        if let Some(info) = self.inflight.remove(&key) {
             if let Some(count) = self.peer_inflight_count.get_mut(&info.peer) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.peer_inflight_count.remove(&info.peer);
                 }
             }
+            self.asked.give_up(&info.peer, &key);
         }
-        self.late_acceptable.remove(modifier_id);
+        self.late_acceptable.forget_key(&key);
     }
 
     /// How many in-flight requests for a given peer.
@@ -719,27 +1032,6 @@ impl DeliveryTracker {
         self.failed.len()
     }
 
-    /// Type byte for a tracked modifier id (`101` for Header,
-    /// `102` for BlockTransactions, `104` for ADProofs, `108` for
-    /// Extension). Checks the live `inflight` map first and falls
-    /// back to the `recently_released` shadow — IDs whose inflight
-    /// entry was just removed by `check_timeouts` / `cancel_peer`
-    /// still report their original type until they're re-requested
-    /// or marked failed. Returns `None` only when the id has never
-    /// been requested or has been received / failed-and-pruned.
-    ///
-    /// Retry-bucket classification must use what was requested via
-    /// `request(...)` (recorded here), not what the `AssemblyTracker`
-    /// knows — block-section IDs from `on_inv` are registered into
-    /// `delivery` without an assembly entry, so assembly-keyed lookup
-    /// would misclassify them as headers.
-    pub fn modifier_type(&self, modifier_id: &[u8; 32]) -> Option<u8> {
-        self.inflight
-            .get(modifier_id)
-            .map(|i| i.modifier_type)
-            .or_else(|| self.recently_released.get(modifier_id).map(|(t, _)| *t))
-    }
-
     /// Whether the aggregate in-flight count has dropped below
     /// `watermark`. Used by the executor to trigger an early refill of
     /// section requests without waiting for the next sync tick.
@@ -755,6 +1047,8 @@ impl Default for DeliveryTracker {
 }
 
 #[cfg(test)]
+mod asked_tests;
+#[cfg(test)]
 mod tests;
 
 /// Point-in-time sizes for operator gauges (audit #257): each counter maps
@@ -767,10 +1061,12 @@ pub struct DeliveryGauges {
     pub peers_with_inflight: usize,
     /// Recently-received id FIFO (duplicate-suppression window).
     pub received_set: usize,
-    /// Late-acceptance allowances (the M-7 leak indicator).
+    /// Modifier ids with a late-delivery record (the M-7 leak indicator).
     pub late_acceptable: usize,
     /// Released-shadow TTL entries.
     pub recently_released: usize,
+    /// Requests sent whose answer has not arrived.
+    pub unanswered: usize,
 }
 
 impl DeliveryTracker {
@@ -782,8 +1078,9 @@ impl DeliveryTracker {
             inflight: self.inflight.len(),
             peers_with_inflight: self.peer_inflight_count.len(),
             received_set: self.received_set.len(),
-            late_acceptable: self.late_acceptable.len(),
+            late_acceptable: self.late_acceptable.ids(),
             recently_released: self.recently_released.len(),
+            unanswered: self.asked.total(),
         }
     }
 }

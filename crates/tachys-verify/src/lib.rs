@@ -87,12 +87,18 @@ impl Report {
 
 /// The node's `packInterlinks` (NipopowAlgos.scala:171): each distinct id is keyed by the index of
 /// its first occurrence and carries its count over the whole vector.
+///
+/// The counts are taken in one pass, to the same result (finding 80).
 pub fn pack_interlinks(links: &[BlockId]) -> Vec<([u8; 2], Vec<u8>)> {
+    let mut times: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    for l in links {
+        *times.entry(l.0.into()).or_default() += 1;
+    }
     let mut out = vec![];
     let mut i = 0;
     while i < links.len() {
-        let qty = links.iter().filter(|l| **l == links[i]).count();
         let id: Vec<u8> = links[i].0.into();
+        let qty = times[&id];
         out.push((
             [ergo_nipopow::INTERLINK_VECTOR_PREFIX, i as u8],
             std::iter::once(qty as u8).chain(id).collect(),

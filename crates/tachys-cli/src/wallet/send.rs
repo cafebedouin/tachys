@@ -751,37 +751,84 @@ pub(super) fn payment_built(s: &Wanted) -> Result<Built, Fail> {
     })
 }
 
+/// How far under the wallet's newest header a payment's boxes are written as made.
+pub(super) const MADE_BEHIND: u32 = 4;
+
+/// The height a payment's boxes are written as made at, given the wallet's newest header and the heights written in
+/// the coins it spends. A node takes a payment only if no box of it claims a height above the node's own next block,
+/// and a node has a header before it has applied the block: for a moment after every block, and for several blocks
+/// when it is slow. A payment written at the newest header's height is refused by such a node as malformed ("outputs
+/// should have creationHeight not exceeding block height"), so it is written `MADE_BEHIND` blocks under it. Never
+/// under the newest of the coins spent: the chain refuses that too, and a node that holds those coins is past it.
+/// Storage rent runs from this height, so a box reads `MADE_BEHIND` blocks older than it is: minutes, in four years.
+pub(super) fn made_height(newest: u32, spent: impl Iterator<Item = u32>) -> u32 {
+    newest
+        .saturating_sub(MADE_BEHIND)
+        .max(spent.max().unwrap_or(0))
+}
+
 /// A payment given up as "not included" is still a valid transaction: a node may yet hold it, and so may a payee
 /// handed it offline. The coins it spends count as this wallet's again, so the next payment could be made from
-/// other boxes and both could confirm. So the next payment always spends one of those coins: then only one of the
-/// two can ever be in the chain. (Its value comes straight back as change.)
-pub(super) fn with_a_released_coin(
+/// other boxes and both could confirm. So the next payment always spends one coin of every payment given up that
+/// could still confirm: then of each of them and this one, only one can ever be in the chain. (The coins' value
+/// comes straight back as change.) A payment given up none of whose coins the wallet still holds can no longer
+/// confirm, and asks for nothing.
+///
+/// Until finding 80 one coin was added in all, and none if the selection already held a coin of any payment given
+/// up: with two given up, the second stayed able to confirm beside a payment made in its place.
+///
+/// One case that rule does not reach: a payment given up none of whose coins the wallet can spend now, because a
+/// payment that still waits holds them. It is not dead until the waiting one confirms, and nothing a new payment
+/// spends would stand in its way: see `given_up_behind_a_waiting_payment`.
+pub(super) fn with_released_coins(
     selection: BoxSelection<ErgoBox>,
     inputs: &[ErgoBox],
     done: &[Done],
 ) -> Result<BoxSelection<ErgoBox>, Fail> {
-    let released: Vec<String> = done
-        .iter()
-        .filter(|d| d.result == "not included")
-        .flat_map(|d| d.inputs.iter().cloned())
-        .collect();
-    let is_released = |b: &ErgoBox| released.contains(&String::from(b.box_id()));
-    Ok(match inputs.iter().find(|b| is_released(b)) {
-        Some(extra) if !selection.boxes.iter().any(is_released) => {
-            let mut boxes = selection.boxes.as_vec().clone();
-            boxes.push(extra.clone());
-            let mut change = selection.change_boxes.clone();
+    let mut boxes = selection.boxes.as_vec().clone();
+    let mut change = selection.change_boxes.clone();
+    for given_up in done.iter().filter(|d| d.result == "not included") {
+        let its = |b: &ErgoBox| given_up.inputs.contains(&String::from(b.box_id()));
+        if boxes.iter().any(its) {
+            continue;
+        }
+        if let Some(extra) = inputs.iter().find(|b| its(b)) {
             change.push(ErgoBoxAssetsData {
                 value: extra.value,
                 tokens: extra.tokens.clone(),
             });
-            BoxSelection {
-                boxes: boxes.try_into().map_err(|_| "box list".to_string())?,
-                change_boxes: change,
-            }
+            boxes.push(extra.clone());
         }
-        _ => selection,
+    }
+    if boxes.len() == selection.boxes.len() {
+        return Ok(selection);
+    }
+    Ok(BoxSelection {
+        boxes: boxes.try_into().map_err(|_| "box list".to_string())?,
+        change_boxes: change,
     })
+}
+
+/// The id of a payment given up that could still confirm and that no payment made now could stand in the way of:
+/// none of its coins is among those the wallet can spend (`inputs`), and a payment still waiting spends one of them.
+/// If the waiting one never confirms, the one given up still can; made now, a payment to the same payee and the one
+/// given up could both confirm. So nothing is built until the waiting one settles (finding 82).
+pub(super) fn given_up_behind_a_waiting_payment<'a>(
+    done: &'a [Done],
+    pending: &[crate::walletfile::Pending],
+    inputs: &[ErgoBox],
+) -> Option<&'a str> {
+    done.iter()
+        .filter(|d| d.result == "not included")
+        .find(|d| {
+            !inputs
+                .iter()
+                .any(|b| d.inputs.contains(&String::from(b.box_id())))
+                && pending
+                    .iter()
+                    .any(|p| p.inputs.iter().any(|i| d.inputs.contains(i)))
+        })
+        .map(|d| d.tx.as_str())
 }
 
 /// A wallet used once a year must not lose coins to storage rent between payments. So a payment also spends the
@@ -1133,7 +1180,13 @@ pub(super) fn cmd_send(c: &Ctx, o: Open) -> Ended {
         "burn" => burn_built(&s)?,
         _ => payment_built(&s)?,
     };
-    let selection = with_a_released_coin(selection, &s.inputs, &w.done)?;
+    if let Some(tx) = given_up_behind_a_waiting_payment(&w.done, &w.pending, &s.inputs) {
+        return Err(format!(
+            "payment {tx} was given up and can still confirm until the payment that waits on its coin settles; one made now could confirm beside it. Nothing was signed: run `tachys wallet status` after a block, then pay"
+        )
+        .into());
+    }
+    let selection = with_released_coins(selection, &s.inputs, &w.done)?;
     // a plain payment or a burn renews the boxes near storage rent (consolidating spends them all already; a payment
     // whose fee is paid in a token is left as its offer was worked out)
     let (selection, renewed) = if sub == "burn"
@@ -1147,8 +1200,17 @@ pub(super) fn cmd_send(c: &Ctx, o: Open) -> Ended {
         say!("renewing {} of this wallet's boxes that are near storage rent: their coins come straight back as change", renewed.len());
     }
     crate::out::set("renewed", &renewed);
-    let (height, v_fee, fee) = (s.height, s.v_fee, s.fee);
-    let mut tb = TxBuilder::new(selection.clone(), outs, height, v_fee, addr.clone());
+    let (v_fee, fee) = (s.v_fee, s.fee);
+    // every box of it, the change and the fee too, is written as made at one height: see `made_height`
+    let made = made_height(s.height, selection.boxes.iter().map(|b| b.creation_height));
+    let outs: Vec<ErgoBoxCandidate> = outs
+        .into_iter()
+        .map(|mut o| {
+            o.creation_height = made;
+            o
+        })
+        .collect();
+    let mut tb = TxBuilder::new(selection.clone(), outs, made, v_fee, addr.clone());
     if !burn.is_empty() {
         tb.set_token_burn_permit(burn.clone());
     }

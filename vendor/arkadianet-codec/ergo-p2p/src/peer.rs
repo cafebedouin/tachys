@@ -3,7 +3,7 @@
 //! Each connected peer transitions through states:
 //!   Connecting → Handshaking → Active → Degraded → Banned/Disconnected
 //!
-//! Scoring uses penalty accumulation with time decay [proposed]:
+//! Scoring uses penalty accumulation with time decay proposed:
 //! - Degraded at score ≥ 50 (rate-limited, deprioritized)
 //! - Temp ban at score > 500 (disconnect, escalating ban duration)
 //! - Score decays 10 points per 10 minutes
@@ -25,6 +25,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INACTIVE_TIMEOUT: Duration = Duration::from_secs(600); // 10 min
 pub const SAFE_INTERVAL: Duration = Duration::from_secs(120); // 2 min between penalties
+
+/// How long after a `GetPeers` the peer's `Peers` reply is accepted.
+pub const PEERS_REPLY_WINDOW: Duration = Duration::from_secs(60);
 
 pub const DEGRADED_THRESHOLD: i32 = 50;
 pub const BAN_THRESHOLD: i32 = 500;
@@ -67,6 +70,18 @@ pub const SYNC_V2_MIN_VERSION: Version = Version {
 
 /// Unique peer identifier (socket address).
 pub type PeerId = SocketAddr;
+
+/// Treat an IPv4-mapped IPv6 socket as the same host as its IPv4 form when
+/// enforcing address budgets. Native IPv6 addresses retain their identity.
+pub fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(ip)),
+        ip => ip,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -256,6 +271,8 @@ pub struct PeerInfo {
     pub state: ConnectionState,
     pub score: PeerScore,
     pub connected_at: Instant,
+    /// Time from starting/accepting the connection to finishing its handshake.
+    pub connection_setup: Option<Duration>,
     /// Wall-clock of the last *valid frame* of any kind from this peer.
     /// Reported as `lastMessage` / `lastSeenMessageTime` on the API and
     /// used for address-book recency ranking — the Scala analogue is
@@ -280,7 +297,7 @@ pub struct PeerInfo {
     /// Bounding a determined attacker is the job of `max_inbound` and the
     /// per-IP / subnet limits.
     ///
-    /// [proposed] divergence from Scala, which drops a connection purely
+    /// proposed divergence from Scala, which drops a connection purely
     /// on `lastStoredActivityTime` age (`NetworkController.scala:307-325`,
     /// `inactiveConnectionDeadline = 10m` in `application.conf:543`) and
     /// so refreshes on any handled message. The divergence is safe for
@@ -300,6 +317,10 @@ pub struct PeerInfo {
     /// Scala-parity decaying score. A fresh `PeerInfo` (reconnect) starts at
     /// 0, giving a returning peer a clean slate.
     delivery_failure_streak: u32,
+    /// When we last sent this peer a `GetPeers`. A `Peers` reply is only
+    /// taken into the address pool while this is recent; see
+    /// [`PeerInfo::take_peers_reply_allowance`].
+    get_peers_sent_at: Option<Instant>,
     /// Populated after handshake completes.
     pub peer_spec: Option<PeerSpec>,
     /// Determined from peer_spec.version after handshake.
@@ -310,9 +331,12 @@ pub struct PeerInfo {
     /// `Arc` so the per-peer I/O task increments lock-free while the
     /// action loop reads via the accessors. A `PeerInfo` clone SHARES
     /// these counters by design — the snapshot path only ever reads
-    /// `&PeerInfo`. Read-only telemetry; never fed into scoring/throttle.
+    /// `&PeerInfo`. Never fed into scoring or the throttle; the download
+    /// scheduler reads that data is arriving ([`PeerInfo::take_received`]).
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
+    /// `bytes_in` at the last [`PeerInfo::take_received`].
+    bytes_in_seen: u64,
 }
 
 impl PeerInfo {
@@ -323,13 +347,16 @@ impl PeerInfo {
             state: ConnectionState::Connecting,
             score: PeerScore::new(now),
             connected_at: now,
+            connection_setup: None,
             last_seen: now,
             last_progress: now,
             delivery_failure_streak: 0,
+            get_peers_sent_at: None,
             peer_spec: None,
             sync_version: SyncVersion::V2, // default until handshake
             bytes_in: Arc::new(AtomicU64::new(0)),
             bytes_out: Arc::new(AtomicU64::new(0)),
+            bytes_in_seen: 0,
         }
     }
 
@@ -345,18 +372,21 @@ impl PeerInfo {
             state: ConnectionState::Handshaking,
             score: PeerScore::new(now),
             connected_at: now,
+            connection_setup: None,
             last_seen: now,
             last_progress: now,
             delivery_failure_streak: 0,
+            get_peers_sent_at: None,
             peer_spec: None,
             sync_version: SyncVersion::V2,
             bytes_in: Arc::new(AtomicU64::new(0)),
             bytes_out: Arc::new(AtomicU64::new(0)),
+            bytes_in_seen: 0,
         }
     }
 
     /// Handles to this peer's byte counters for the per-peer I/O task to
-    /// increment after each successful framed read/write — `(in, out)`.
+    /// increment as bytes arrive and after each framed write — `(in, out)`.
     pub fn byte_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
         (Arc::clone(&self.bytes_in), Arc::clone(&self.bytes_out))
     }
@@ -364,6 +394,13 @@ impl PeerInfo {
     /// Cumulative post-handshake framed bytes received from this peer.
     pub fn bytes_in(&self) -> u64 {
         self.bytes_in.load(Ordering::Relaxed)
+    }
+
+    /// Bytes received since the last call. They may belong to a message that
+    /// is not complete yet.
+    pub fn take_received(&mut self) -> u64 {
+        let total = self.bytes_in();
+        total - std::mem::replace(&mut self.bytes_in_seen, total)
     }
 
     /// Cumulative post-handshake framed bytes sent to this peer.
@@ -391,6 +428,7 @@ impl PeerInfo {
         }
         self.sync_version = SyncVersion::for_peer(&spec.version);
         self.peer_spec = Some(spec);
+        self.connection_setup = Some(now.saturating_duration_since(self.connected_at));
         self.state = ConnectionState::Active;
         // A completed handshake is progress in its own right, and it is
         // the point at which the peer enters the `INACTIVE_TIMEOUT`
@@ -405,7 +443,7 @@ impl PeerInfo {
     /// skip score accumulation and route straight to the year-long ban
     /// (`apply_permanent_ban`), matching Scala's
     /// `addToBlacklist(... PermanentPenalty)` which uses
-    /// `(360 * 10).days`; we cap at one year as a [proposed] divergence
+    /// `(360 * 10).days`; we cap at one year as a proposed divergence
     /// since at that horizon "banned" is operationally indistinguishable
     /// from "forever" and the address-book ban record stays bounded.
     pub fn penalize(&mut self, penalty: Penalty, now: Instant) -> PenaltyOutcome {
@@ -460,6 +498,21 @@ impl PeerInfo {
         }
     }
 
+    /// Record that we sent this peer a `GetPeers`.
+    pub fn note_get_peers_sent(&mut self, now: Instant) {
+        self.get_peers_sent_at = Some(now);
+    }
+
+    /// Whether a `Peers` message from this peer answers a `GetPeers` we sent
+    /// within [`PEERS_REPLY_WINDOW`]. Consumes the allowance, so one request
+    /// admits one reply.
+    pub fn take_peers_reply_allowance(&mut self, now: Instant) -> bool {
+        match self.get_peers_sent_at.take() {
+            Some(sent) => now.saturating_duration_since(sent) <= PEERS_REPLY_WINDOW,
+            None => false,
+        }
+    }
+
     /// Consecutive modifier-delivery timeouts since this peer's last accepted
     /// delivery. A peer at or above [`DELIVERY_DEGRADE_STREAK`] is dropped
     /// from the preferred download set.
@@ -492,9 +545,9 @@ impl PeerInfo {
         )
     }
 
-    /// IPv4 /16 subnet (first 2 octets). Returns None for non-IPv4.
+    /// IPv4 /16 subnet, including IPv4-mapped sockets. Native IPv6 returns None.
     pub fn subnet(&self) -> Option<[u8; 2]> {
-        match self.addr.ip() {
+        match canonical_ip(self.addr.ip()) {
             std::net::IpAddr::V4(ip) => {
                 let octets = ip.octets();
                 Some([octets[0], octets[1]])
