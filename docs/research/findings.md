@@ -1833,10 +1833,10 @@ stack that runs out ends the process, and since finding 64 the process is the ap
 - *It was known elsewhere.* The reference stops at the ninth type read inside another since sigmastate 6.0.7
   (`SigmaConstants.MaxTypeDepth` = 8; a code that stands for two collections counts once), which the node ships since
   v6.0.8. mwaddip/sigma-rust, the fork mwaddip/ergo-node-rust builds on, has the same bound since 2026-11-07.
-  ergoplatform/sigma-rust does not have it on `develop`, and no issue or pull request there offered it. Its value and
-  sigma-proposition readers are bounded at the pinned revision (110 levels); the type reader was not. A second reading
-  of the library's source, by another run of the model that wrote this and told nothing of the finding, found this
-  reader too: its word, no person's.
+  ergoplatform/sigma-rust does not have it on `develop`; it was offered there on 2027-01-01 as pull request 1072,
+  open when this was written. Its value and sigma-proposition readers are bounded at the pinned revision (110
+  levels); the type reader was not. A second reading of the library's source, by another run of the model that wrote
+  this and told nothing of the finding, found this reader too: its word, no person's.
 - *The second shape.* sigmastate 6.0.7 changed one more rule of reading (1020): a collection is refused when its
   elements are of a type the reference calls zero-width (`Unit`, a collection of such, or a tuple of nothing else).
   The library lacked that rule too: it read such a collection, and made room for every element it is said to hold. It
