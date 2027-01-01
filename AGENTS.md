@@ -31,10 +31,11 @@ More: `docs/agents.md`. The fields of every answer: `docs/json.md`.
 
 ## If you are working on this repository
 
-- `cargo tests` must pass (no network needed). It is `cargo test --workspace` without four of the vendored codec's
+- `cargo tests` must pass (no network needed; on Rust 1.99 or newer, which the vendored codec asks for). It is `cargo test --workspace` without four of the vendored codec's
   tests that go by the clock and fail on a busy machine (`.cargo/config.toml` names them), and
   `cargo clippy -p tachys -p tachys-verify -p tachys-net -p tachys-c --all-targets -- -D warnings` must be clean. The
-  vendored codec under `vendor/` is kept as upstream wrote it: do not reformat or lint it.
+  vendored codec under `vendor/` is kept as upstream wrote it, but for what its `NOTICE.md` lists: do not reformat or
+  lint it.
 - The four tachys crates are rustfmt-formatted, and CI checks it: run
   `cargo fmt -p tachys -p tachys-verify -p tachys-net -p tachys-c` before a commit. Never a bare `cargo fmt`, which
   would rewrite `vendor/` too.

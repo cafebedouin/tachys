@@ -265,7 +265,9 @@ pub(crate) async fn outbox(args: &[String]) -> crate::out::Ended {
             // its coins are there and it did not pass the check here: refused, so not sent (a node penalises a peer that
             // delivers an invalid transaction), and set aside, never deleted or called dead on that alone. Until
             // finding 80 a carrier deleted it, and a wallet it was held for was told its boxes would never come.
-            Err((why, _, Against::NotChecked)) => {
+            // Only on a proof that settles: one from above the agreed tip settles nothing, and the payment is kept
+            // to be tried again (the last arm).
+            Err((why, true, Against::NotChecked)) => {
                 let moved = set_aside(&state, &f, &hex(&id));
                 say!(
                     "  {} REFUSED before submission: {why}; {}",

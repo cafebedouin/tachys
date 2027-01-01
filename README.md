@@ -60,15 +60,16 @@ tachys history --state DIR
 program can call the wallet in its own process with `tachys::call(args, input)`, and any other through a C
 interface to the same call (`crates/tachys-c/tachys.h`). A panic inside the wallet is answered, not passed on; a
 stack overflow or an abort inside it would take the caller down with it. The malformed proofs that caused either
-are refused before they reach the verifier, and the other decoders were fuzzed without one, but that is a fuzz, not
-a proof: `docs/roadmap.md`.
+are refused before they reach the verifier. The fuzz later found a stack overflow in the signing library's decoders,
+which is now built from a fork that refuses those bytes (finding 78); the decoders have been fuzzed without one
+since, but that is a fuzz, not a proof: `docs/roadmap.md`.
 
 ## For a phone
 
 `android/` is the app: several wallets, send and receive with ERG and tokens, receipts as QR codes, payments
 signed offline and sent later, signing requests from other sites, all on the same core. It has run on a Galaxy
 Note 2 from 2012, with the core as a program the app started for each thing it did. The app now loads the core as a
-library and calls it in its own process (3.8 MB for that phone, 6.0 MB for a 64-bit one), and that build has synced
+library and calls it in its own process (3.8 MB for that phone, 5.9 MB for a 64-bit one), and that build has synced
 and paid on the Note 2. `docs/android.md` says what has been tried on a phone and what has not: the released build was
 tried by hand on the Note 2 by the maintainer, and on no other phone. A release carries an APK for each kind of phone, signed with the project's key (`SECURITY.md` gives
 its fingerprint), and the Linux program; the checksums are beside them. The APKs are the maintainer's builds; the
@@ -141,6 +142,7 @@ Two things it lays groundwork for (`docs/roadmap.md`):
 ```
 cargo tests                              # about 1280 tests, some 1080 of them the vendored codec's own; no network
                                          # (`cargo test --workspace` less four of the codec's that go by the clock)
+                                         # the tests want Rust 1.99 or newer (the codec asks for it); the program, 1.89
 cargo run --release -p tachys -- tips --state state        # learn the tip from mainnet peers
 ```
 

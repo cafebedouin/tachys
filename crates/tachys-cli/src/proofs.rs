@@ -44,8 +44,8 @@ pub(crate) fn boxes(args: &[String]) -> crate::out::Ended {
     let mut cost = RestCost::default();
 
     // which boxes
-    let ids: Vec<String> = if !ids_arg.is_empty() {
-        ids_arg.split(',').map(|s| s.trim().to_string()).collect()
+    let mut ids: Vec<String> = if !ids_arg.is_empty() {
+        crate::wallet::ids_given(&ids_arg)
     } else {
         cost.sent += address.len();
         cost.requests += 1;
@@ -87,6 +87,8 @@ pub(crate) fn boxes(args: &[String]) -> crate::out::Ended {
         );
         ids
     };
+    // a box named twice, by a person or by a node's list, is proven and counted once
+    crate::wallet::one_spelling(&mut ids);
     if ids.is_empty() {
         say!("no boxes to prove");
         return Ok(());
@@ -763,11 +765,6 @@ pub(crate) fn included(args: &[String]) -> crate::out::Ended {
     }
 }
 
-/// What a carrier can check about someone else's payment once it is online: the inputs exist and
-/// are unspent (box proof against the agreed chain), and the spending proofs verify against them.
-/// Returns the height the inputs were proven at, or the reason to refuse.
-/// An `Err` carries whether the refusal is for good (`true`: the payment can be dropped) or may pass (`false`: a
-/// network failure, or something seen only in a block above `agreed`, which settles nothing).
 /// What a check of a carried payment found against it, beside the words for it.
 pub(crate) enum Against {
     /// Nothing either way: the proof could not be had.
@@ -783,6 +780,12 @@ pub(crate) enum Against {
     NotChecked,
 }
 
+/// What a carrier can check about someone else's payment once it is online: the inputs exist and
+/// are unspent (box proof against the agreed chain), and the spending proofs verify against them.
+/// Returns the height the inputs were proven at, or the reason to refuse.
+/// An `Err` carries the words, whether what was seen is settled (`true`) or may yet change (`false`: a network
+/// failure, or something seen only in a block above `agreed`, which settles nothing), and what was found against the
+/// payment. Only `Against` says whether it can be dropped, and `NotChecked` never does.
 pub(crate) fn check_parcel(
     peer: &str,
     chain: &mut Vec<Header>,

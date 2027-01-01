@@ -776,6 +776,10 @@ pub(super) fn made_height(newest: u32, spent: impl Iterator<Item = u32>) -> u32 
 ///
 /// Until finding 80 one coin was added in all, and none if the selection already held a coin of any payment given
 /// up: with two given up, the second stayed able to confirm beside a payment made in its place.
+///
+/// One case that rule does not reach: a payment given up none of whose coins the wallet can spend now, because a
+/// payment that still waits holds them. It is not dead until the waiting one confirms, and nothing a new payment
+/// spends would stand in its way: see `given_up_behind_a_waiting_payment`.
 pub(super) fn with_released_coins(
     selection: BoxSelection<ErgoBox>,
     inputs: &[ErgoBox],
@@ -803,6 +807,28 @@ pub(super) fn with_released_coins(
         boxes: boxes.try_into().map_err(|_| "box list".to_string())?,
         change_boxes: change,
     })
+}
+
+/// The id of a payment given up that could still confirm and that no payment made now could stand in the way of:
+/// none of its coins is among those the wallet can spend (`inputs`), and a payment still waiting spends one of them.
+/// If the waiting one never confirms, the one given up still can; made now, a payment to the same payee and the one
+/// given up could both confirm. So nothing is built until the waiting one settles (finding 82).
+pub(super) fn given_up_behind_a_waiting_payment<'a>(
+    done: &'a [Done],
+    pending: &[crate::walletfile::Pending],
+    inputs: &[ErgoBox],
+) -> Option<&'a str> {
+    done.iter()
+        .filter(|d| d.result == "not included")
+        .find(|d| {
+            !inputs
+                .iter()
+                .any(|b| d.inputs.contains(&String::from(b.box_id())))
+                && pending
+                    .iter()
+                    .any(|p| p.inputs.iter().any(|i| d.inputs.contains(i)))
+        })
+        .map(|d| d.tx.as_str())
 }
 
 /// A wallet used once a year must not lose coins to storage rent between payments. So a payment also spends the
@@ -1154,6 +1180,12 @@ pub(super) fn cmd_send(c: &Ctx, o: Open) -> Ended {
         "burn" => burn_built(&s)?,
         _ => payment_built(&s)?,
     };
+    if let Some(tx) = given_up_behind_a_waiting_payment(&w.done, &w.pending, &s.inputs) {
+        return Err(format!(
+            "payment {tx} was given up and can still confirm until the payment that waits on its coin settles; one made now could confirm beside it. Nothing was signed: run `tachys wallet status` after a block, then pay"
+        )
+        .into());
+    }
     let selection = with_released_coins(selection, &s.inputs, &w.done)?;
     // a plain payment or a burn renews the boxes near storage rent (consolidating spends them all already; a payment
     // whose fee is paid in a token is left as its offer was worked out)

@@ -105,8 +105,8 @@ fuzz_target!(|data: &[u8]| {
                 assert!(theirs.is_none());
                 return;
             }
-            // the last four bytes under the largest message: the reference counts the id and the bytes of each
-            // modifier, the copy the four of its length as well
+            // the last bytes under the largest message (anything within 64 of it is let through here): the reference
+            // counts the id and the bytes of each modifier, the copy the four of its length as well
             if ours.is_some() && theirs.is_none() && as_headers.len() > 8_194_304 - 64 {
                 return;
             }

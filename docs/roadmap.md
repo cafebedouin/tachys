@@ -27,7 +27,9 @@ Done:
   checked against the box id and its signatures against its coins, and so tells a late payment from a double-spent
   one (findings 56, 59).
 - Bytes from nodes, peers and pages fuzzed through the decoders that read them, from seeds made in the tests (peer
-  messages: synthetic); only box proofs ever failed (findings 52 and 57). The JSON of REST answers was not fuzzed.
+  messages: synthetic); box proofs failed (findings 52 and 57), and once the signing library's own decoders: a type
+  nested thousands deep ran it out of stack, and it is now built from a fork that refuses such bytes (finding 78). The
+  JSON of REST answers was not fuzzed.
 - The phone screens after the changes (Restore, Receive, Send, consolidation, Sign) run on the Galaxy Note 2 on
   testnet, and two faults found there fixed (finding 58).
 
@@ -56,13 +58,15 @@ Open, in the order they matter:
 7. **The scalar arithmetic the signing library uses** carries an advisory (RUSTSEC-2026-0387); what was checked
    and what was not is in finding 48. The library itself is built from a fork that adds two of the reference
    node's rules (finding 78): the commits are not yet in ergoplatform/sigma-rust, one of them is another author's
-   open pull request (1035) and has had no review there, and whether the chain holds a box either rule refuses
+   open pull request (1035), which no maintainer there has reviewed (this project's check of it against the v6.0.8
+   jar is on the pull request), and whether the chain holds a box either rule refuses
    was not looked for. Other rules of the reference the library may lack were not surveyed past sigmastate 6.0.7.
 8. **Testnet has no difficulty floor to speak of** (its checkpoint's difficulty divided by 1024 is nothing), and
    its default quorum is two network groups. Linking to the checkpoint now holds it to the difficulty rule all the way.
 9. **The release checkpoint and seed list age.** The difficulty floor halves every thirty days from the checkpoint,
    and a first run fetches more as it ages; a release should carry a recent one (`anchors/`, `seeds-*.txt`).
-10. **The app on other phones, and its release build**: the screens were run on the Note 2 with a debug build only;
+10. **The app on other phones, and its release build**: the screens were run on the Note 2 with a debug build, and a release build
+    signed with a debug key was started and synced there (finding 81);
     not on the Pixel 6 since, not with the camera, not on mainnet.
 
 ## Toward a true NiPoPoW wallet
@@ -125,7 +129,8 @@ Ideas for this, none started (2026-11-24):
 
 ## Smaller things
 
-- The codec against the reference node. It was read against the node's source (v6.0.10) field by field in findings
+- The codec against the reference node. It was read against the node's source (its branch `v6.0.10`; the same files as the release
+  v6.0.9) field by field in findings
   79 and 80, and follows it but where it says otherwise here. The largest frame taken is 8,194,304 bytes where the
   node's `MaxMessageSize` is 16,388,608: that is the largest `Modifiers` message a node writes, so nothing the
   wallet asks for is cut off, but it is a choice and not the node's limit. A REST address is kept only if it reads

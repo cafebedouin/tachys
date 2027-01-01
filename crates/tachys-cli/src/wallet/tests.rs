@@ -529,6 +529,91 @@ fn a_box_id_has_one_spelling_however_it_was_given() {
 }
 
 #[test]
+fn a_box_named_twice_or_again_in_capitals_on_a_command_line_is_one_box() {
+    let (a, b) = ("ab".repeat(32), "01".repeat(32));
+    let given = format!("{a}, {}, {b},{a},,{}", a.to_uppercase(), b.to_uppercase());
+    assert_eq!(settle::ids_given(&given), [a, b]);
+    assert!(settle::ids_given("").is_empty());
+}
+
+#[test]
+fn a_page_of_a_nodes_list_is_as_long_as_the_node_made_it_whatever_is_left_out_of_it() {
+    let id = "ab".repeat(32);
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&format!(
+        r#"[{{"boxId":"{}"}},{{"boxId":"not an id"}},{{"other":1}}]"#,
+        id.to_uppercase()
+    ))
+    .unwrap();
+    assert_eq!(settle::page_ids(&entries), (vec![id], 3));
+}
+
+#[test]
+fn nothing_is_paid_while_a_payment_given_up_has_its_only_coins_in_one_that_still_waits() {
+    use crate::walletfile::Pending;
+    let done = |tx: &str, result: &str, inputs: &[&str]| Done {
+        tx: tx.into(),
+        watch: String::new(),
+        inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        result: result.into(),
+        seen_at: 0,
+        other: Default::default(),
+    };
+    let waiting = |inputs: &[&str]| Pending {
+        inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        ..Default::default()
+    };
+    let coin = |i: u16| {
+        ErgoBox::from_box_candidate(
+            &ErgoBoxCandidateBuilder::new(
+                BoxValue::try_from(ERG).unwrap(),
+                address(0).script().unwrap(),
+                1,
+            )
+            .build()
+            .unwrap(),
+            TxId::zero(),
+            i,
+        )
+        .unwrap()
+    };
+    let (a, b) = (coin(1), coin(2));
+    let (ia, ib) = (String::from(a.box_id()), String::from(b.box_id()));
+    let given_up = [done("aa", "not included", &[&ia])];
+    // its coin is one the wallet can spend: the next payment spends it, and the rule is the old one
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&given_up, &[], std::slice::from_ref(&a)),
+        None
+    );
+    // its coin is gone and nothing waits on it: it was spent in the chain, and the payment given up is dead
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&given_up, &[waiting(&[&ib])], std::slice::from_ref(&b)),
+        None
+    );
+    // its coin is held by a payment that still waits: it can confirm yet, and a payment from `b` would not stop it
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&given_up, &[waiting(&[&ia])], std::slice::from_ref(&b)),
+        Some("aa")
+    );
+    // one of two coins still to hand: the next payment spends that one, so it is not refused
+    let two = [done("bb", "not included", &[&ia, &ib])];
+    assert_eq!(
+        given_up_behind_a_waiting_payment(&two, &[waiting(&[&ia])], std::slice::from_ref(&b)),
+        None
+    );
+    // a payment that confirmed or lost its coins is no concern, whatever waits
+    for settled in ["confirmed", "coins spent"] {
+        assert_eq!(
+            given_up_behind_a_waiting_payment(
+                &[done("cc", settled, &[&ia])],
+                &[waiting(&[&ia])],
+                &[]
+            ),
+            None
+        );
+    }
+}
+
+#[test]
 fn a_payment_after_two_given_up_spends_a_coin_of_each() {
     let st = state("released-two");
     let (me, payee) = (address(0), text(&address(1)));

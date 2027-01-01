@@ -670,7 +670,8 @@ pub const CODE_GET_NIPOPOW_PROOF: u8 = 90;
 pub const CODE_NIPOPOW_PROOF: u8 = 91;
 
 const MAX_INV_OBJECTS: usize = 400;
-/// Four times the reference node's largest modifiers message: what is taken from a peer, and the most that is sent.
+/// The reference node's ceiling for a modifiers message (`ModifiersSpec.maxMsgSizeWithReserve`, four times its
+/// `maxMessageSize`): what is taken from a peer, and the most that is sent.
 const MAX_MODIFIERS_BYTES: usize = 2_048_576 * 4;
 const MAX_SYNC_V1_IDS: usize = 1000;
 const MAX_SYNC_V2_HEADERS: usize = 50;

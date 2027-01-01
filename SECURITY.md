@@ -26,7 +26,10 @@ SHA-256 is
 The signing library (sigma-rust) is built from the maintainer's fork at a fixed revision: ergoplatform/sigma-rust
 and three commits it does not have yet (`docs/maintaining.md`, "Dependencies"; finding 78). v0.0.1 and v0.0.2 are
 built on the revision before those commits: bytes from a stranger can end `tachys serve --accept-parcels` there
-(finding 78), and nothing in it moves money. Use a release after them.
+(finding 78), and nothing in it moves money. Two faults of the wallet's own in those releases can, by
+their source (not run on them): a box id given again in capitals is counted twice and answered `first_seen: true`,
+and a payment made after two were given up leaves one of them able to confirm beside it (finding 80). Use a release
+after them.
 
 Known and accepted, so not news: RUSTSEC-2026-0387 (`crypto-bigint`, through the signing library; what was checked
 is in `.cargo/audit.toml` and finding 48 of `docs/research/findings.md`), and the open items listed in

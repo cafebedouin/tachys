@@ -130,6 +130,27 @@ pub(crate) fn one_spelling(ids: &mut Vec<String>) {
     ids.retain(|id| seen.insert(id.clone()));
 }
 
+/// The ids given with `--ids`, each once and in one spelling: a box named twice, or again in capitals, is one box.
+pub(crate) fn ids_given(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = text
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    one_spelling(&mut ids);
+    ids
+}
+
+/// The box ids in one page of a node's list, and how many entries the page had: what is no id is left out of the
+/// first and counted in the second, so a page is not taken for the last one because an entry of it was dropped.
+pub(crate) fn page_ids(entries: &[serde_json::Value]) -> (Vec<String>, usize) {
+    let ids = entries
+        .iter()
+        .filter_map(|b| b["boxId"].as_str().and_then(as_box_id))
+        .collect();
+    (ids, entries.len())
+}
+
 /// Asks every node what it lists for each address, and adds what is not yet asked about: a node can hide a box
 /// but cannot invent one, because everything listed is proven like a receipt. Handed back: whether every node
 /// answered in full for every address, and whether any answered at all.
@@ -161,17 +182,21 @@ pub(super) fn listed_at(
                 cost.received += text.len();
                 any_listed = true;
                 // only what reads as an id is taken, and written one way (see `one_spelling`)
-                let mut page: Vec<String> = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.as_array().map(|x| {
-                            x.iter()
-                                .filter_map(|b| b["boxId"].as_str().and_then(as_box_id))
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default();
-                let n_page = page.len();
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                let (mut page, n_page) = page_ids(&entries);
+                // an entry that is no id is not asked about: the page is as long as the node made it, and what the
+                // node listed is not taken for everything
+                if page.len() != n_page {
+                    say!(
+                        "reconcile: {n} listed {} entries that are no box id; they are left out",
+                        n_page - page.len()
+                    );
+                    all_listed = false;
+                }
                 // 200 were asked for: a node that answers with more is not taken at its word for the rest, and what
                 // it listed is not taken for everything
                 if n_page > 200 {
@@ -917,11 +942,8 @@ pub(super) fn cmd_sync(c: &Ctx, o: Open) -> Ended {
     }
     let mut tracked: Vec<String> = w.boxes.keys().cloned().collect();
     let mut ids: Vec<String> = match sub {
-        "receive" => arg(args, "--ids", String::new())?
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        // in one spelling from the start: the pools are asked about these before the later `one_spelling`
+        "receive" => ids_given(&arg(args, "--ids", String::new())?),
         "status" | "restore" | "watch" => {
             // boxes we created ourselves (change from our own payments) are looked for without asking anyone
             let mut v = tracked.clone();
