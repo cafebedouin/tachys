@@ -59,3 +59,22 @@ tips: two of seven seed peers answered (213.239.193.208:9023 ergoref 6.0.7, 176.
 a phone (the run of 2026-12-31 was of 612b68c: runs/2026-12-31-before-0.0.3.txt); the rig's light-overlay,
 offline-payee and dishonest-payer (run on finding 81's code, the same log); the fuzz targets (the fuzz crate was
 type-checked); Rust 1.98.1.
+
+==== the checkpoints of the release, later the same day
+./refresh-anchors.sh wrote mainnet at 1950155 (id 50b76eab..., the same from two well-known nodes and the explorer;
+  24 hours old; difficulty 47754365632512, where the checkpoint of 2026-12-14 at 1937796 had 72531662864384) and
+  testnet at 704509 (id 81dff01c..., the same from its well-known node and its explorer; 1,920 blocks under the tip
+  at 706429, which is 131 hours there; difficulty 1).
+the suite as CI runs it, with them: 1288 passed, 0 failed, 7 ignored (the machine was busy: load 12 to 17).
+a release build, `tachys version`: 0.0.3, checkpoint at height 1950155, 1 day old.
+tips, mainnet, a first run: agreed, five peers heard, tip 1950883, 718 headers linked to the checkpoint (227,977
+  bytes, 2.1 s), no refusals.
+tips, testnet, a first run: two peers heard, 1,915 headers linked to the checkpoint (562,488 bytes, 21 s), then
+  NOT TRUSTED, code below_pace: "tip at height 706434 is below 709764, half the height 5 days since the checkpoint
+  would bring".
+  Testnet's blocks by height, as its well-known node dates them (UTC): 696276 12-13 23:52; 700000 12-16 22:29;
+  703000 12-22 13:09; 704509 12-26 23:30; 705500 12-29 19:35; 706000 12-31 03:41; 706400 01-01 08:57. That is
+  1,266 blocks a day over the first stretch, 535 over the second, then 341, 349, 374 and 328, at difficulty 1 at
+  every height named from 703000 on. The wallet takes testnet's pace as a block every 45 s: 1,920 a day, and half of it 960.
+not run with them: clippy and the format check (no source changed); the rig; a phone; `sync` and a payment on
+  either network.

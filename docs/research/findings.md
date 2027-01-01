@@ -2272,7 +2272,12 @@ comment beside it held, and is above.
   names (Grok); the tests in `tests/wire.rs`, in bytes worked by hand, are what holds the wallet there.
 - *Seen on testnet and left.* With the checkpoint of 2026-12-14 no tip is heard on testnet: its difficulty fell from
   2,491 at the checkpoint to 1 within two weeks, under the floor the checkpoint sets (a 1024th of its own: 2). The
-  build of 2026-12-15 does the same. A checkpoint taken after the fall sets no such floor.
+  build of 2026-12-15 does the same. A checkpoint taken after the fall sets no such floor, and does not bring
+  testnet back. Run with the checkpoints this release carries (testnet at 704509, taken 2027-01-01): a first run
+  links 1,915 headers to the checkpoint and refuses the tip as `below_pace`. Since 2026-12-22 testnet has made 325 to
+  375 blocks a day at difficulty 1, by its well-known node; its pace is 1,920 a day, and a first run wants half of
+  that since the checkpoint (finding 55). So an install with no chain kept cannot use testnet with this checkpoint
+  while that lasts, nor with any taken since the pace fell. The rule is as it was.
 
 **Tests:** three new: `nothing_is_paid_while_a_payment_given_up_has_its_only_coins_in_one_that_still_waits`,
 `a_box_named_twice_or_again_in_capitals_on_a_command_line_is_one_box` and
